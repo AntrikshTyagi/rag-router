@@ -1,0 +1,12 @@
+# Offline dry run: simulated pipelines, fake LLM, synthetic fixtures. Numbers mean nothing.
+extends: [base.yaml, e1.yaml, e2.yaml, e3.yaml, e4.yaml, e5.yaml]
+
+mock: true
+paths: {artifacts_dir: artifacts_mock, results_dir: results_mock, tracked_dir: ""}
+router: {entity_counter: regex}
+cost: {usd_per_1k_prompt_tokens: 0.0002, usd_per_1k_completion_tokens: 0.02}   # placeholders
+repeats: 2
+experiments:
+  e2: {clients: [1, 8], warmup_s: 0.2, duration_s: 1.0, open_loop_rates: [20, 200]}
+  e3: {bootstrap: 200}
+  e4: {clients: 8, warmup_s: 0.2, duration_s: 1.0, bootstrap: 200}

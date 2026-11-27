@@ -1,0 +1,18 @@
+# Walking skeleton (P0.9): a toy corpus through both pipelines, the query path and F1.
+#   python -m tests.make_fixtures          # synthetic toy corpus, or prepare/build-corpus/verify for real data
+#   python scripts/walking_skeleton.py
+extends: [base.yaml, e1.yaml, e2.yaml, e3.yaml, e4.yaml, e5.yaml]
+
+paths: {artifacts_dir: artifacts_toy, results_dir: results_toy, tracked_dir: ""}
+vector: {collection_prefix: toy}
+data:
+  slices_mb: [1]
+  reference_slice_mb: 1
+  n_nq: 20
+  n_hotpot: 20
+  n_multihop: 20                      # only these questions' articles, not the whole news corpus
+  n_global: 10
+  update_base_mb: 1
+repeats: 1
+experiments:
+  e1: {vector_repeats: 1, graph_repeats: 1}

@@ -1,0 +1,58 @@
+# vLLM and Qdrant with one command (P0.5). Not yet run: written without Docker or a GPU.
+#
+#   MODEL=<model id> HF_TOKEN=<token> docker compose up -d
+#   curl localhost:8000/v1/models        # vLLM is up (model loading can take minutes)
+#   curl localhost:6333/collections      # Qdrant is up
+#
+# The query API is opt-in, because it needs indexes that do not exist on day one:
+#   docker compose --profile api up -d
+#
+# Once it works, replace the `latest` tags with fixed versions: the launch command is part
+# of the experiment setup.
+#
+# No Docker on the cluster? Keep ports 8000 and 6333 and nothing else changes:
+#   ragrouter/serving/start_vllm.sh
+#   QDRANT__STORAGE__STORAGE_PATH=artifacts/indexes/vector ./qdrant
+# or run the same two images with Apptainer.
+services:
+  vllm:
+    image: vllm/vllm-openai:latest
+    # Model must match llm.model in configs/base.yaml. --generation-config vllm stops the model
+    # repo's generation_config.json from supplying sampling defaults (P0.3).
+    # Same flags as ragrouter/serving/start_vllm.sh, which explains each one.
+    command: ["--model", "${MODEL:-cyankiwi/Qwen3-4B-Instruct-2507-AWQ-4bit}", "--max-model-len", "16384",
+              "--kv-cache-dtype", "fp8", "--enforce-eager", "--max-num-seqs", "32",
+              "--no-enable-prefix-caching", "--gpu-memory-utilization", "0.92",
+              "--generation-config", "vllm", "--seed", "0"]
+    ports: ["127.0.0.1:8000:8000"]   # this machine only: the API has no password
+    ipc: host
+    environment:
+      HF_TOKEN: ${HF_TOKEN:-}
+    volumes:
+      - ${HF_HOME:-~/.cache/huggingface}:/root/.cache/huggingface
+    deploy:
+      resources:
+        reservations:
+          devices: [{driver: nvidia, count: 1, capabilities: [gpu]}]
+
+  qdrant:
+    image: qdrant/qdrant:v1.20.0   # same version as scripts/start_qdrant.sh
+    ports: ["127.0.0.1:6333:6333"]
+    volumes:
+      # bind mount at vector.storage_root, so its size can be measured; must be local disk (not NFS)
+      - /tmp/${USER}/qdrant_storage:/qdrant/storage
+
+  app:
+    profiles: ["api"]
+    build: .
+    depends_on: [vllm, qdrant]
+    ports: ["127.0.0.1:8080:8080"]
+    environment:
+      RAGROUTER_SLICE: ${SLICE:-100MB}
+      RAGROUTER_CONFIG: ${CONFIG:-configs/base.yaml}
+      RAGROUTER_SET: "llm.base_url=http://vllm:8000/v1;vector.url=http://qdrant:6333"
+    volumes:
+      - ./configs:/app/configs
+      - ./artifacts:/app/artifacts
+      - ./results:/app/results
+    command: ["uvicorn", "ragrouter.serving.app:app", "--host", "0.0.0.0", "--port", "8080"]

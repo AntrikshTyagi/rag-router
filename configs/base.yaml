@@ -1,0 +1,153 @@
+# Everything held constant across experiments. Experiment configs (e1.yaml ... e5.yaml)
+# start with `extends: base.yaml` and override only what they vary.
+# Week-1 decisions still open are marked DECIDE; settled ones are marked DECIDED with the date
+# (see CHANGELOG.md). Change a DECIDED value only as a team, and before indexing starts.
+
+seed: 0
+
+paths:
+  artifacts_dir: artifacts            # everything large; put on shared disk and symlink (P0.10)
+  results_dir: results                # one folder per run, never edited by hand
+  tracked_dir: docs/data              # committed copies of the manifests and the data card
+
+compute:                              # P0.11-P0.13: fill in; used by `ragrouter scale-gate`
+  host: ecetesla4.uwaterloo.ca        # P0.1, decided 2026-11-24: shared ECE teaching server, no root
+  gpu: "NVIDIA GeForce RTX 3070 8 GB" # 7.65 GiB visible to CUDA; driver 580.178.04, CUDA 13.0
+  gpu_hours_remaining: 200            # DECIDE
+  gate_fraction: 0.33                 # skip a build projected above this share of what remains
+
+llm:                                  # the one shared vLLM server
+  base_url: http://localhost:8000/v1
+  model: cyankiwi/Qwen3-4B-Instruct-2507-AWQ-4bit   # P0.2, revised 2026-11-24 for the 8 GB GPU.
+                                      # Qwen3-4B-Instruct-2507 (Apache 2.0, ungated, non-thinking only) in
+                                      # a 4-bit AWQ build: 3.28 GiB of weights. Qwen3-8B does not fit.
+                                      # Also the default in serving/start_vllm.sh and docker-compose.yml:
+                                      # change all three together, and never after indexing starts.
+  max_model_len: 16384                # the server's window (--max-model-len); 32k does not fit in 8 GB
+  api_key: EMPTY
+  timeout_s: 600
+
+# P0.3: frozen generation settings. Every LLM call goes through serving/llm.py, which sends all
+# of these explicitly; vLLM is launched with `--generation-config vllm` so the model repo's own
+# generation_config.json never fills in a value we did not choose. Change only as a team.
+generation:
+  temperature: 0.0
+  top_p: 1.0
+  presence_penalty: 0.0               # raise only if the temperature-0 check finds repetition loops
+  chat_template_kwargs:               # The 2507 Instruct model never thinks; this stays as a guard in case
+    enable_thinking: false            # the model is swapped for one that does (sent on every call)
+  max_tokens: {single: 64, multi: 64, global: 400, default: 400}   # by question type
+  max_context_chars: 40000            # cap on context in the prompt (P3.12): about 10k tokens, so
+                                      # context + prompt + answer stay inside the 16k window
+  system_prompt: >-
+    Answer the question using only the provided context.
+    If the question asks for a fact, reply with just the answer -- a name, date, number,
+    yes or no -- in a few words, with no explanation.
+    If the question asks about themes or patterns across many documents, reply with a concise summary.
+    If the context does not contain the answer, reply: unknown
+
+judge:                                # DECIDE: leave empty to reuse `llm`; a different or
+  base_url: ""                        # larger model avoids the generator judging itself
+  model: ""
+  max_tokens: 200                     # one verdict and reason per criterion (P5.3)
+  # chat_template_kwargs: {}          # uncomment if the judge is not served by vLLM: the
+                                      # default (generation's) only makes sense for vLLM models
+
+question_gen:                         # P1.9 and P1.11; not on either answering route
+  temperature: 0.7                    # global questions need variety; deliberately not 0
+  max_tokens: 500                     # personas, tasks and global questions
+  update_max_tokens: 120              # one Q/A pair per E5 update document
+
+embedding:                            # shared by both pipelines and the learned router
+  model: BAAI/bge-small-en-v1.5       # reads at most 512 tokens
+  dim: 384                            # checked by `ragrouter preflight`
+  device: cpu
+  batch_size: 64
+  threads: 1
+
+chunking:                             # DECIDED 2026-11-23; shared chunker, token-based, <= 512 with title
+  chunk_tokens: 384
+  overlap_tokens: 48
+
+vector:
+  url: http://localhost:6333
+  storage_root: /tmp/$USER/qdrant_storage   # Qdrant's storage directory ($USER is expanded). Local
+                                      # disk only: Qdrant does not work on NFS, and /home on ecetesla4
+                                      # is NFS. /tmp is wiped on reboot; the vector index rebuilds on
+                                      # CPU in minutes (E1 measures it)
+  collection_prefix: slice
+  top_k: 5                            # DECIDED 2026-11-23
+  upsert_batch: 256
+  hnsw: {m: 16, ef_construct: 100, ef_search: 128}   # one fixed config, never tuned
+
+graph:                                # LightRAG
+  mode: hybrid                        # DECIDED 2026-11-23: local + global, as in Fig 1; `mix` also
+                                      # pulls vector chunks and would blur the comparison
+  workers: 8                          # parallel LLM calls; the 16k-window server holds about 30k
+                                      # tokens of context cache, so more workers would only queue
+  insert_batch: 50                    # documents per checkpointed batch
+  persist_per_batch: true             # save LightRAG's stores once per batch, not after every document.
+                                      # Same graph; the per-document saves left the GPU idle ~45%
+                                      # of the time at 110k nodes (measured 2026-11-27)
+  llm_max_tokens: 3000
+  init_kwargs:                        # passed to LightRAG(...); names are for lightrag-hku 1.4.x
+    entity_extract_max_gleaning: 1    # the 10 MB graph (2026-11-25 to 27) was built with 1; keep it
+                                      # (P3.7). 0 would halve extraction calls for any rebuild
+  query_kwargs:                       # passed to QueryParam(...)
+    top_k: 40
+    max_total_tokens: 10000           # graph context budget; must fit the 16k window with the prompt
+
+cost:                                 # P0.8, see ragrouter/cost.py
+  gpu_usd_per_hour: 1.0               # DECIDE once and cite, e.g. a cloud list price for the same GPU
+  calibration_parallel: 8             # benchmark level the token rates are taken from (E4's client count)
+  usd_per_1k_prompt_tokens: null      # empty until `ragrouter bench-llm` (P4.2); it prints both rates
+  usd_per_1k_completion_tokens: null
+
+data:
+  slices_mb: [10, 30, 40, 50, 100]    # 40 added 2026-11-27: the largest graph that fits the Dec 5 plan.
+                                      # 50 added 2026-11-27 after the 2.6x build speed-up, built only if
+                                      # 40 finishes early (phases slice50, trim30, index50).
+                                      # Slices are nested and filler order depends only on the largest
+                                      # size, so adding 40 leaves 10, 30 and 100 unchanged
+  reference_slice_mb: 10              # REVISED 2026-11-27 (was 100): slice for router labels, E2, E3, E4.
+                                      # The 10 MB graph took about 42 h on the RTX 3070; 30 and 100 MB
+                                      # cannot be built before the 2026-12-03 deadline
+  wikipedia_dump: 20231101.en
+  revisions:                          # P1.1: Hugging Face dataset commits. Empty = the current commit,
+    nq: ""                            # which `ragrouter prepare` prints; paste it here on the first
+    hotpotqa: ""                      # real download and commit, so every rerun reads the same data
+    multihop_rag: ""
+    wikipedia: ""
+  n_nq: 1000                          # upper bounds; prepare shrinks them until all gold
+  n_hotpot: 1000                      # documents fit the smallest slice (P1.7)
+  nq_window_tokens: 800
+  gold_budget: 0.9                    # share of the smallest slice gold documents may take
+  splits: {train: 0.6, val: 0.2, test: 0.2}
+  n_global: 100
+  update_base_mb: 10
+  update_fractions: [0.01, 0.05, 0.10]
+  n_update_questions: 20
+  workloads:
+    "80_15_5": {single: 0.80, multi: 0.15, global: 0.05}
+    "50_30_20": {single: 0.50, multi: 0.30, global: 0.20}
+  workload_size: 200
+
+router:
+  f1_threshold: 0.5                   # DECIDED 2026-11-23 (P6.2): success = F1 >= this, or gold answer
+                                      # contained; global: judge did not prefer the other route. Frozen
+                                      # before any test-split result is seen
+  entity_counter: spacy               # spacy (en_core_web_sm) | regex
+  threshold: auto                     # auto = chosen on validation; or a number in (0, 1)
+  f1_tolerance: 0.05                  # auto: cheapest threshold within 5% of always-graph F1
+  heuristic: {min_entities: 2, long_words: 16, min_structure: 1}   # start values, tuned on validation
+
+service:
+  url: ""                             # empty = harness calls the service in-process;
+  max_concurrency: 256                # set to http://host:8080 to load-test the API over HTTP
+  timeout_s: 300
+
+slo:                                  # P5.10: maximum sustainable QPS is the highest load with
+  p99_s: 10.0                         # p99 under this limit and
+  max_error_rate: 0.01                # under 1% errors
+
+repeats: 3

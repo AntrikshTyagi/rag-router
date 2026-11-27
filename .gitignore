@@ -1,0 +1,9 @@
+__pycache__/
+*.egg-info/
+.pytest_cache/
+# Never commit artefacts or results (P0.4). Committed copies of the manifests and the data
+# card are written to docs/data/ by `ragrouter build-corpus`.
+artifacts*/
+results*/
+# Local exports of the project status report (the live copy is the shared doc)
+*Project_Status_Report*
