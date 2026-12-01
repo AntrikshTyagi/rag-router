@@ -24,7 +24,9 @@ Lines most likely to need a tweak on another release are marked `# API:`.
 from __future__ import annotations
 
 import json
+import os
 import shutil
+import subprocess
 import time
 from pathlib import Path
 
@@ -33,6 +35,117 @@ from ...types import Retrieval, Usage
 from ..base import Pipeline, dir_bytes
 
 STAGES = ("extraction", "merge", "query_keywords")
+PAUSED_EXIT = 75  # sysexits EX_TEMPFAIL: the build stopped for time and resumes in the next job
+
+
+class BuildPaused(SystemExit):
+    """Raised before a batch that would not finish by RAGROUTER_DEADLINE (v2: 2-hour gpu-submit
+    jobs). Every finished batch is already saved, so the next job resumes from here."""
+
+    def __init__(self, msg: str):
+        print(msg, flush=True)
+        super().__init__(PAUSED_EXIT)
+
+
+def deadline() -> float | None:
+    """Unix time by which a build must stop starting batches, from RAGROUTER_DEADLINE (unset: none)."""
+    v = os.environ.get("RAGROUTER_DEADLINE", "").strip()
+    return float(v) if v else None
+
+
+# ---- disk guard (2026-11-29: a full 20 GB quota cut a save short and corrupted v1's 40 MB graph)
+DISK_STOP_EXIT = PAUSED_EXIT
+
+
+def home_usage_gb() -> float | None:
+    """Space used under $HOME, in GB (du; quotas on both servers are per home directory)."""
+    out = subprocess.run(["du", "-sk", os.path.expanduser("~")], capture_output=True, text=True)
+    try:
+        return int(out.stdout.split()[0]) / 1024 / 1024
+    except (IndexError, ValueError):
+        return None
+
+
+def largest_file_gb(folder) -> float:
+    """Size of the largest file in a folder, in GB (0 if none)."""
+    try:
+        return max((f.stat().st_size for f in Path(folder).iterdir() if f.is_file()), default=0) / 1e9
+    except OSError:
+        return 0.0
+
+
+def check_disk(cfg: dict, working_dir=None) -> None:
+    """Stop before a batch when the home quota is nearly full. Keeps graph.min_free_gb free plus room
+    for one more copy of the graph's largest file, which a crash-safe save briefly needs. Every
+    finished batch is saved, so free space and rerun the same phase. Off without graph.home_quota_gb."""
+    quota = cfg.get("home_quota_gb")
+    if not quota:
+        return
+    keep = cfg.get("min_free_gb", 3) + (largest_file_gb(working_dir) if working_dir else 0.0)
+    used = home_usage_gb()
+    if used is not None and used > quota - keep:
+        print(f"    graph: STOP before the next batch: home uses {used:.1f} of {quota} GB "
+              f"(keeps {keep:.1f} GB free). Free space, then rerun the same phase.", flush=True)
+        raise SystemExit(DISK_STOP_EXIT)
+
+
+# ---- crash-safe saves (2026-11-29 and 30: two saves cut short left a truncated or empty graph file)
+_ATOMIC: list[str] | None = None
+
+
+def _atomic(write):
+    """Wrap a write(obj, file_name, ...) so it writes <file_name>.tmp and then renames it over the
+    old file. A save that is cut short leaves the previous complete file in place."""
+    def wrapper(obj, file_name, *args, **kwargs):
+        tmp = f"{file_name}.tmp"
+        result = write(obj, tmp, *args, **kwargs)
+        os.replace(tmp, file_name)
+        return result
+    return wrapper
+
+
+def make_saves_atomic() -> list[str]:
+    """Make LightRAG's file stores write atomically: its JSON stores, the NetworkX graph and the
+    nano-vectordb files. Returns what was patched; checked by `ragrouter preflight`.  # API: 1.4.x"""
+    global _ATOMIC
+    if _ATOMIC is not None:
+        return _ATOMIC
+    done = []
+    for mod_name in ("lightrag.kg.json_kv_impl", "lightrag.kg.json_doc_status_impl"):
+        try:
+            mod = __import__(mod_name, fromlist=["write_json"])
+        except ImportError:
+            continue
+        if hasattr(mod, "write_json"):
+            mod.write_json = _atomic(mod.write_json)
+            done.append(mod_name.rsplit(".", 1)[1])
+    try:
+        from lightrag.kg.networkx_impl import NetworkXStorage
+
+        NetworkXStorage.write_nx_graph = staticmethod(_atomic(NetworkXStorage.write_nx_graph))
+        done.append("networkx_impl")
+    except (ImportError, AttributeError):
+        pass
+    try:
+        from nano_vectordb import NanoVectorDB
+
+        plain_save = NanoVectorDB.save
+
+        def save(self):
+            real = self.storage_file
+            self.storage_file = f"{real}.tmp"
+            try:
+                plain_save(self)
+            finally:
+                self.storage_file = real
+            os.replace(f"{real}.tmp", real)
+
+        NanoVectorDB.save = save
+        done.append("nano_vectordb")
+    except (ImportError, AttributeError):
+        pass
+    _ATOMIC = done
+    return done
 
 
 def stage_of(prompt: str, system_prompt: str | None, kwargs: dict) -> str:
@@ -87,6 +200,8 @@ class GraphPipeline(Pipeline):
             return await emb.aencode(list(texts))
 
         self.working_dir.mkdir(parents=True, exist_ok=True)
+        print(f"    graph: crash-safe saves for {', '.join(make_saves_atomic()) or 'NOTHING (check lightrag version)'}",
+              flush=True)
         self.rag = LightRAG(  # API: constructor fields
             working_dir=str(self.working_dir),
             llm_model_func=self._model_func(),
@@ -95,7 +210,9 @@ class GraphPipeline(Pipeline):
             embedding_func=EmbeddingFunc(embedding_dim=emb.dim, max_token_size=emb.max_tokens, func=embed),
             chunk_token_size=self.chunking["chunk_tokens"],  # P3.5: same size and overlap as the vector route
             chunk_overlap_token_size=self.chunking["overlap_tokens"],
-            enable_llm_cache_for_entity_extract=True,  # resumability
+            # Replays extraction after a crash. graph.extract_cache: false for v1's 100 MB build, where
+            # the cache (1.9 GB at 50 MB) does not fit the quota; crash-safe saves lose at most a batch.
+            enable_llm_cache_for_entity_extract=self.cfg.get("extract_cache", True),
             enable_llm_cache=False,  # never answer a repeated query from cache
             **self.cfg.get("init_kwargs", {}),
         )
@@ -127,8 +244,19 @@ class GraphPipeline(Pipeline):
         todo = [d for d in docs if d.doc_id not in done]
         await self.open()
         bs, new = self.cfg.get("insert_batch", 50), []
+        stop_at, past = deadline(), self.progress()
         for i in range(0, len(todo), bs):
             batch = todo[i : i + bs]
+            check_disk(self.cfg, self.working_dir)
+            if stop_at is not None:
+                # Expect the next batch to take as long per document as the slowest of the last three,
+                # with a margin. Per document, because the batch size can change (2026-11-29: the first
+                # 100-document batch after 50-document ones was started with too little time left).
+                recent = [e["wall_s"] / max(1, len(e["doc_ids"])) for e in (past + new)[-3:]] or [18.0]
+                need = 1.5 * max(recent) * len(batch)
+                if time.time() + need > stop_at:
+                    raise BuildPaused(f"    graph: pausing before batch {i // bs + 1} ({len(todo) - i} docs left): "
+                                      f"needs ~{need / 60:.0f} min, {max(0.0, stop_at - time.time()) / 60:.0f} min left")
             before = {s: u.copy() for s, u in self.stage_usage.items()}
             t0 = time.perf_counter()
             await self._ainsert_batch([f"{d.title}\n{d.text}" for d in batch], [d.doc_id for d in batch])
@@ -159,12 +287,27 @@ class GraphPipeline(Pipeline):
         async def deferred(*args, **kwargs):
             return None
 
+        # LightRAG's record of processed documents is saved last, after every other store, and not
+        # at all during the batch. If a save is cut short, the record is still the old one, so the
+        # batch's documents count as not done and are processed again on resume: never marked done
+        # while missing from the graph.
+        status = getattr(rag, "doc_status", None)  # API
+        hold = status is not None and hasattr(status, "index_done_callback")
+        if hold:
+            save_status = status.index_done_callback
+            status.index_done_callback = deferred
         rag._insert_done = deferred
         try:
-            await rag.ainsert(texts, ids=ids)  # API
+            try:
+                await rag.ainsert(texts, ids=ids)  # API
+            finally:
+                del rag._insert_done  # back to the class method
+            await orig()
         finally:
-            del rag._insert_done  # back to the class method
-        await orig()
+            if hold:
+                del status.index_done_callback  # back to the class method, whatever happened
+        if hold:
+            await save_status()  # only after a batch that finished and saved
 
     def _stats_from(self, docs, entries: list[dict]):
         stages = {s: {"prompt": 0, "completion": 0, "calls": 0} for s in STAGES}

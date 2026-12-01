@@ -133,6 +133,17 @@ def check_spacy(cfg: dict) -> tuple[str, str]:
     return "PASS", "en_core_web_sm loads"
 
 
+def check_saves(cfg: dict) -> tuple[str, str]:
+    """LightRAG's stores write crash-safe (temporary file, then rename) in this install."""
+    from .pipelines.graph.pipeline import make_saves_atomic
+
+    want = {"json_kv_impl", "json_doc_status_impl", "networkx_impl", "nano_vectordb"}
+    got = set(make_saves_atomic())
+    if want <= got:
+        return "PASS", "crash-safe saves for " + ", ".join(sorted(got))
+    return "FAIL", "not crash-safe: " + ", ".join(sorted(want - got)) + " (LightRAG release differs; see pipeline.py)"
+
+
 def packages() -> tuple[str, str]:
     found = []
     for p in PACKAGES:
@@ -150,6 +161,7 @@ def run(cfg: dict, only: list[str] | None = None) -> int:
         "lightrag": lambda: check_lightrag(cfg),
         "embedder": lambda: check_embedder(cfg),
         "spacy": lambda: check_spacy(cfg),
+        "saves": lambda: check_saves(cfg),
         "packages": packages,
     }
     failed = 0

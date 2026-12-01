@@ -28,7 +28,7 @@ from ..router.policies import Learned, Random, build_policies
 from ..router.train import classification
 from ..serving.service import build_service
 from ..logschema import FILE_NAME
-from .common import load_e3_answers, load_test, warn_if_uncalibrated
+from .common import LoadCheckpoint, load_e3_answers, load_test, warn_if_uncalibrated
 
 DEPLOYABLE = ("always_vector", "always_graph", "heuristic", "learned", "random")
 
@@ -96,13 +96,29 @@ async def run(cfg: dict, slice_mb=None, online=None) -> dict:
     names = [n for n in e["policies"] if n != "random"]
     policies = build_policies(cfg, names, labels)
     embedder = build_embedder(cfg)
-    run_dir = start_run(cfg, "e4", slice=slice_)
+    # Resumable (v2): the online part is 2 workloads x 5 policies x `repeats` load runs of about
+    # 5 minutes, more than one 2-hour job. The offline part is recomputed (seconds, deterministic).
+    ck = LoadCheckpoint(cfg, "e4", slice_, {"e3_run": e3_run.name, "policies": e["policies"], "online": online,
+                                            "workloads": list(cfg["data"]["workloads"]), "repeats": cfg["repeats"],
+                                            "clients": e["clients"], "warmup_s": e["warmup_s"],
+                                            "duration_s": e["duration_s"]},
+                        start_run, run_budget_s=e["warmup_s"] + e["duration_s"] + 120)
+    run_dir = ck.run_dir
     warn_if_uncalibrated(cfg)
     result = {"slice": slice_, "e3_run": e3_run.name, "workloads": {}}
-    svc = None
-    if online:
-        svc = await build_service(cfg, slice_, [n for n in names if n in DEPLOYABLE], run_dir.name,
-                                  run_dir / FILE_NAME, embedder=embedder)
+    ck.svc = None  # the service, built on first use
+    try:
+        await _workloads(cfg, e, slice_, names, policies, labels, answers, embedder, online, ck, result)
+    finally:
+        if ck.svc is not None:
+            await ck.svc.close()
+    finish_run(run_dir, result)
+    ck.finish()
+    return result
+
+
+async def _workloads(cfg, e, slice_, names, policies, labels, answers, embedder, online, ck, result) -> None:
+    run_dir = ck.run_dir
 
     for wname in cfg["data"]["workloads"]:
         queries = [q for q in load_workload(cfg, wname) if q.qid in answers]
@@ -124,16 +140,27 @@ async def run(cfg: dict, slice_mb=None, online=None) -> dict:
                      for t in e["threshold_sweep"]]
 
         live = None
-        if svc:
-            if random_policy:
-                svc.policies["random"] = random_policy
+        if online:
             live = {}
-            for name in [n for n in e["policies"] if n in svc.policies]:
+            for name in [n for n in e["policies"] if n in DEPLOYABLE and (n in names or n == "random")]:
+                if name == "random" and not random_policy:
+                    continue
                 runs = []
                 for rep in range(cfg["repeats"]):
-                    await svc.restart()
-                    runs.append(await load_test(cfg, svc, name, queries, run_dir, f"{wname}_{name}_r{rep}",
-                                                clients=e["clients"], warmup_s=e["warmup_s"], duration_s=e["duration_s"]))
+                    tag = f"{wname}_{name}_r{rep}"
+                    if tag not in ck.done:
+                        ck.check_time()
+                        if ck.svc is None:  # built only when a load run is still to do
+                            ck.svc = await build_service(cfg, slice_, [n for n in names if n in DEPLOYABLE],
+                                                         run_dir.name, run_dir / FILE_NAME, embedder=embedder)
+                        if random_policy:
+                            ck.svc.policies["random"] = random_policy
+                        t0 = time.time()
+                        await ck.svc.restart()
+                        ck.save(tag, await load_test(cfg, ck.svc, name, queries, run_dir, tag, clients=e["clients"],
+                                                     warmup_s=e["warmup_s"], duration_s=e["duration_s"]),
+                                time.time() - t0)
+                    runs.append(ck.done[tag])
                 live[name] = {"clients": e["clients"], "error_rate": float(np.mean([r["error_rate"] for r in runs])),
                               **agg(runs, ("qps", "p50", "p95", "p99"))}
         result["workloads"][wname] = {"mix": cfg["data"]["workloads"][wname], "n": len(queries), "offline": offline,
@@ -149,8 +176,3 @@ async def run(cfg: dict, slice_mb=None, online=None) -> dict:
                   f"global ok={fmt(r['global_not_worse'])} {r['tokens_per_query']:6.0f} tok/q "
                   f"{r['pct_graph']:5.1f}% graph  acc={fmt(r['routing']['accuracy'])}{tail}")
         print(f"  success criteria: {result['workloads'][wname]['success_criteria']}")
-
-    if svc:
-        await svc.close()
-    finish_run(run_dir, result)
-    return result

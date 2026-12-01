@@ -18,10 +18,13 @@ def faithfulness(rows: list[dict], cfg: dict) -> list[float]:
 
     # Its own client (LangChain), so it gets the judge's settings explicitly (P0.3).
     j = llm_kwargs(cfg, "judge")
-    extra = {"chat_template_kwargs": j["chat_template_kwargs"]} if j["chat_template_kwargs"] else None
+    extra = dict(j.get("extra_body") or {})
+    if j["chat_template_kwargs"]:
+        extra["chat_template_kwargs"] = j["chat_template_kwargs"]
+    opt = {k: j[k] for k in ("top_p", "seed") if j.get(k) is not None}  # judge.drop_params leaves these out
     llm = LangchainLLMWrapper(ChatOpenAI(base_url=j["base_url"], model=j["model"], api_key=j["api_key"],
-                                         temperature=j["temperature"], top_p=j["top_p"], seed=j["seed"],
-                                         extra_body=extra))  # API: langchain-openai extra_body
+                                         temperature=j["temperature"], max_retries=j.get("max_retries", 2),
+                                         extra_body=extra or None, **opt))  # API: langchain-openai extra_body
     ds = EvaluationDataset.from_list([{"user_input": r["question"], "response": r["answer"],
                                        "retrieved_contexts": r["contexts"]} for r in rows])
     return [float(x) for x in evaluate(ds, metrics=[Faithfulness(llm=llm)]).to_pandas()["faithfulness"]]

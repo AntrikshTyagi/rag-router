@@ -23,6 +23,7 @@ Experiments
   e1                    indexing scalability; builds the indexes everything else uses
   scale-gate            project larger graph builds from the latest e1 and apply the GPU-budget rule
   e3                    quality and cost by query type, both routes, every question
+  e3-judge              judge the global questions of E3 runs marked pending (judge model served)
   ragas                 RAGAS faithfulness on a sample of e3's answers (optional dependency)
   judge-export          blinded sheet of global-question pairs for hand labelling
   judge-agreement FILE  agreement between the filled sheet and the judge
@@ -177,6 +178,7 @@ def main(argv=None) -> None:
     cmd("integration-test", "--slice", "-n")
     cmd("e1", "--slices", "--pipelines", "--resume", "--workers")
     cmd("e3", "--slice", "--splits", "--limit", "--rescore")
+    cmd("e3-judge")
     cmd("ragas", "--slice", "-n")
     cmd("judge-export", "--slice", "-n")
     cmd("judge-agreement", positional="file")
@@ -186,7 +188,8 @@ def main(argv=None) -> None:
     cmd("e5", "--pipelines")
 
     a = ap.parse_args(argv)
-    config = a.config or (f"configs/{a.cmd}.yaml" if Path(f"configs/{a.cmd}.yaml").exists() else "configs/base.yaml")
+    base_cmd = {"e3-judge": "e3"}.get(a.cmd, a.cmd)   # e3-judge finishes E3's runs: E3's settings
+    config = a.config or (f"configs/{base_cmd}.yaml" if Path(f"configs/{base_cmd}.yaml").exists() else "configs/base.yaml")
     cfg = load_config(config, a.set)
     show = lambda obj: print(json.dumps(obj, indent=2, default=str))  # noqa: E731
 
@@ -260,6 +263,10 @@ def main(argv=None) -> None:
             e3.rescore(cfg, a.slice)
         else:
             asyncio.run(e3.run(cfg, a.slice, _names(a.splits), a.limit))
+    elif a.cmd == "e3-judge":
+        from .experiments import e3
+
+        asyncio.run(e3.judge_pending(cfg))
     elif a.cmd == "ragas":
         from .experiments import e3
 

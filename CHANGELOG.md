@@ -69,7 +69,308 @@ Status words in the tracker:
 
 ## Pushes
 
-### pending — 50 MB step prepared; note on one interrupted batch
+### pending — E2 and E4 resume across 2-hour jobs
+
+- **Date:** 2026-11-30
+- **Branch:** `staging` (same code on both branches)
+- **Plan tasks:** E2, E4
+
+**Problem.** v1's E4 started at 00:17 UTC on Dec 1 and was stopped at the 2-hour limit with nothing
+saved. Its online part is 2 workloads x 4 deployable policies (+ random) x 3 repeats of a load run
+of about 5 minutes (60 s warm-up, 180 s measured, restart), and E2 is 27 such runs: neither fits in
+one job, so both would have restarted from zero every turn.
+
+**Fix.** `LoadCheckpoint` (in `experiments/common.py`) saves each finished load run's result to
+`results/partial_<e2|e4>_<slice>_<key>/runs.jsonl`; a rerun with the same settings continues in the
+same run folder and measures only what is missing. Before each run it checks `RAGROUTER_DEADLINE`
+and pauses (exit 75) if 1.3x the longest run so far would not fit. The key covers every setting
+that affects the measurements (policies, clients, repeats, warm-up, duration, and for E4 the E3 run),
+so changed settings start a fresh checkpoint. E4's offline part (replay from E3) is recomputed each
+time: seconds, deterministic. The service is built only when a load run is still to do. Each load
+run restarts the service as before, so repeats stay independent.
+
+| File | Change |
+|---|---|
+| `ragrouter/experiments/common.py` | `LoadCheckpoint` |
+| `ragrouter/experiments/e2.py` | load runs checkpointed, deadline check |
+| `ragrouter/experiments/e4.py` | online load runs checkpointed, deadline check |
+| `tests/test_load_resume.py` | new: E2 and E4 pause and resume without measuring anything twice |
+
+**Verified:** 57 tests pass offline on v2.
+
+### a884955 — Fix: `e3-judge` failed with KeyError 'experiments'
+
+- **Date:** 2026-11-30
+- **Branch:** `staging` (same code on both branches)
+- **Plan tasks:** E3
+
+**Problem.** The first judge jobs on nebula21 (22:51 and 22:52 UTC) judged all 78 global questions,
+then failed while recomputing the tables: `ragrouter e3-judge` loaded `configs/base.yaml`, which has no
+`experiments` block (that lives in `configs/e3.yaml`). The offline test passed because its config
+carried that block. No verdict was lost: all 78 per run are in `verdicts.jsonl` and are reused.
+
+**Fix.** `e3-judge` uses E3's config file. `judge_pending` recomputes each run's tables with the
+settings stored in that run's own `config.json`, and no longer needs `experiments` at all. The test now
+runs `judge_pending` on a config without `experiments`, and a CLI dry run confirmed `e3-judge` gets
+`experiments.e3` (concurrency 16, bootstrap 1000).
+
+| File | Change |
+|---|---|
+| `ragrouter/cli.py` | `e3-judge` reads `configs/e3.yaml` |
+| `ragrouter/experiments/e3.py` | tables from the run's stored config; safe concurrency fallback |
+| `tests/test_e3_judge.py` | judges with a config that has no `experiments` block |
+
+**Verified:** 54 tests pass offline on v2. **Open:** rerun the two `judge` lines.
+
+### 66d1c68 — Local judge: gpt-oss-20b in its own job, after E3
+
+- **Date:** 2026-11-30
+- **Branch:** `staging` (same code on both branches; the job scripts are on `v2-nebula`)
+- **Plan tasks:** P5.3, E3, P6.1, E4
+
+**Why.** The free Gemini key gave 404 for 2.5 Flash (closed to new keys) and 503 for 3.8 Flash, and a
+paid key was not an option. The judge is now `openai/gpt-oss-20b`, a different model family from the
+Qwen generators, served by vLLM on nebula21. v1 and v2 are judged by the same model with the same
+settings, with no rate limits and no outside service.
+
+**How.** The GPU holds one model at a time, so judging moved out of the E3 job:
+- With `judge.deferred: true`, E3 answers every question and writes its tables, but marks the run
+  `"judge": "pending"` and leaves the global questions unjudged.
+- `ragrouter e3-judge` (phase `judge`) judges every pending E3 run, all slices, then rewrites
+  `answers.jsonl`, `judge_pairs.jsonl` and `summary.json`. Verdicts are saved one by one in
+  `verdicts.jsonl`, so a stopped job loses nothing. It checks that the server really serves the judge
+  model, and exits 75 (stays in the job list) while an E3 run is still answering.
+- `nebula_job.sh`: a job with only `judge`/`judgecheck` phases starts `start_vllm.sh` with `JUDGE=1`,
+  which serves gpt-oss-20b (this branch's script, also for v1 jobs).
+- `train-router` and E4 exit 75 while their slice's E3 is still answering or not yet judged, instead
+  of failing or building labels without verdicts, so their job-list line waits its turn.
+- `e3 --rescore` keeps the run's judge marker. Without `judge.deferred` (or in mock mode) E3 still
+  judges inline, as before; the Gemini settings (key file, dropped parameters) remain available.
+
+| File | Change |
+|---|---|
+| `ragrouter/experiments/e3.py` | deferred judging, `judge_pending`, shared `judge_items` |
+| `ragrouter/experiments/common.py` | `load_e3_answers` refuses an unjudged run (exit 75) |
+| `ragrouter/cli.py` | `e3-judge` |
+| `configs/base.yaml` | `judge`: gpt-oss-20b on localhost, `deferred`, `reasoning_effort: low`, concurrency 32 |
+| `ragrouter/serving/start_vllm.sh` (v2) | `JUDGE=1` mode |
+| `scripts/nebula_job.sh` (v2) | judge jobs serve the judge model |
+| `scripts/run_pipeline.sh` | phases `judge`, `judgecheck` |
+| `scripts/judge_check.py` | local servers: shows what is served, fails if it is not the judge |
+| `tests/test_e3_judge.py` | new: deferred flow, waiting for a paused E3, wrong model, inline judging |
+
+**Verified:** full test suite passes offline (54 tests on v2; staging's suite plus the new tests).
+**Open:** download gpt-oss-20b on nebula21; a `judgecheck` job.
+
+### d940302, c59133b — Gemini as the external judge for E3 (replaced by the next entry)
+
+- **Date:** 2026-11-30
+- **Branch:** `staging` (same code on both branches)
+- **Plan tasks:** P5.3, E3
+
+**Why.** With an empty `judge` block the generator (Qwen3) would judge its own answers. The judge is
+now Gemini through Google's OpenAI-compatible endpoint, so both versions are judged by the same
+external model and their win rates can be compared.
+
+**What changed.**
+- `llm_kwargs` reads the key from `judge.api_key_file` (`~/.judge_api_key`, mode 600, never in the
+  repo), leaves out the settings in `judge.drop_params` (`seed`, `presence_penalty`), passes
+  `judge.extra_body` (`reasoning_effort: none`, so hidden thinking does not use up `max_tokens`) and
+  sets the client's `max_retries`. A setting set to `None` is no longer sent.
+- E3 judges with its own semaphore (`judge.concurrency`, 4) instead of the answering concurrency,
+  retries a failed judge call after 30, 60, 120, 240 and 480 s on top of the client's retries, and
+  saves each verdict to `verdicts.jsonl` in the checkpoint folder. A pause or an API outage during
+  judging loses nothing: the next run judges only the questions that are left.
+- RAGAS faithfulness uses the same judge settings (dropped parameters, extra body, retries).
+- `scripts/judge_check.py`: shows the endpoint and model, whether the key is set (never the key), lists
+  the available Gemini models with `--list`, and runs one real `judge_pair` on a weak and a detailed
+  answer. Exit 0 when the detailed answer wins.
+
+| File | Change |
+|---|---|
+| `ragrouter/serving/llm.py` | `api_key_file`, `drop_params`, `extra_body`, `max_retries`; `None` settings not sent |
+| `ragrouter/experiments/e3.py` | judge semaphore, retries, verdict checkpoint |
+| `ragrouter/eval/ragas_eval.py` | judge settings passed through |
+| `configs/base.yaml` | `judge` block for `gemini-3.8-flash` (2.5 Flash returns 404 for new keys), `reasoning_effort: low`, `max_tokens` 4096 |
+| `scripts/judge_check.py` | new |
+| `tests/test_generation_settings.py` | key file and dropped parameters |
+
+**Verified:** the two judge tests run by hand (pytest is not on the Mac VM); the full suite runs on
+nebula21 with `python -m pytest -q`.
+**Verified on nebula21:** the key works and lists the models; `gemini-2.5-flash` answers 404 (closed to new
+keys), hence 3.8 Flash. `judge_check.py --model/--effort` tries other settings without editing the config.
+An empty or missing key file now stops with a clear message.
+**Open:** a passing `judge_check.py` run; Gemini's free tier has low daily limits
+(E3 makes 6 calls per global test question), so a billed key is safer.
+
+### 5cccb75 — Cost rates from a benchmark on the same GPU; setup and serving results
+
+- **Date:** 2026-11-30
+- **Branch:** `staging` (same code on both branches)
+- **Plan tasks:** P0.8, P4.2, E1
+
+**Cost rates.** The benchmark from Nov 25 (v1, RTX 3070) gave $0.000066 per 1,000 prompt tokens and
+$0.000715 per 1,000 completion tokens at 8 parallel requests and $1 per GPU-hour, but the rates were
+never copied into the config, so E3 and E4 would have reported tokens only. Both versions' experiments
+now run on nebula21, so the 3070 rates don't apply. `calibrate()` (called by E3 and E4) fills empty
+rates from the newest `bench-llm` run for the same model on the same GPU, and never from other
+hardware. Each version runs `bench` on nebula21 before its E3.
+
+**Results added to `docs/results/README.md`:** the data card per slice; the vector index against the
+graph at 10 MB (vector 361 to 403 s on ecetesla4 and 204 to 219 s on nebula21, against 33.4 h and
+6.6 h for the graph: about 110x to 310x); v1's throughput table (prefill flat at about 4,200 tokens/s,
+generation 51 -> 1,310 tokens/s from 1 to 64 requests); a pointer to `REPORT_INPUTS.md` for the
+literature comparison.
+
+| File | Change |
+|---|---|
+| `ragrouter/experiments/common.py` | `calibrate()` |
+| `tests/test_calibrate.py` | New: same model and GPU only |
+| `docs/results/README.md` | Setup and serving section |
+| `CHANGELOG.md` | This entry |
+
+### pending — Results folder: build cost and analysis per corpus size
+
+- **Date:** 2026-11-30
+- **Branch:** `staging` (same files on both branches)
+
+`docs/results/` holds one page per version: v1 (Qwen3-4B, built on ecetesla4) and v2 (Qwen3-30B-A3B,
+nebula21). Each has the build cost per size step (text, GPU hours, h per MB, tokens, calls, tokens per
+KB), graph sizes, an analysis, and every change with its measured effect. `README.md` compares both.
+Numbers come from `scripts/results_summary.py`, which reads the build records (`progress.jsonl` and
+the copies kept in `results/`) and assigns each batch to the smallest slice containing its documents.
+Headlines: v1 to 50 MB took 97.2 GPU-hours and 442.2 M tokens, graph 406,274 nodes and 445,198 edges;
+v2 at 10 MB took 6.6 GPU-hours and 98.2 M tokens, with 25% more nodes and 51% more edges than v1.
+
+| File | Change |
+|---|---|
+| `docs/results/README.md`, `v1_ecetesla4.md`, `v2_nebula21.md` | New |
+| `.gitignore` | `!docs/results/`: `results*/` hid the folder |
+| `scripts/results_summary.py` | New (copied from `v2-nebula`) |
+| `CHANGELOG.md` | This entry |
+
+### pending — 100 MB within the quota: extraction cache off for index100; guard margin grows with the graph
+
+- **Date:** 2026-11-30
+- **Branch:** `staging`
+
+**v1's 100 MB plan within the 20 GB quota** (sizes measured 12:20 Nov 30): the 50 MB graph folder
+holds the extraction cache (1.9 GB, its largest file), the relation and entity vector files
+(1.5 and 1.4 GB), the graph (0.43 GB) and about 0.4 GB more; the disk compresses them to about 3.5 GB.
+At 100 MB the folder would be about 7 GB with the cache, about 4 to 4.5 GB without it.
+
+- `index100` deletes the extraction cache once it has moved the 50 MB graph, and builds with
+  `graph.extract_cache=false`. With crash-safe saves a crash costs at most one batch, so the cache
+  isn't needed.
+- `graph.min_free_gb` 4 -> 1. The guard now adds room for one more copy of the graph's largest file,
+  which a crash-safe save briefly writes, so the margin grows with the graph.
+- Before `index100`: copy the 10 and 50 MB graphs to nebula21 (group16), so the 50 MB graph survives
+  being grown in place and the local 10 MB graph can go after v1's 10 MB experiments.
+
+| File | Change |
+|---|---|
+| `ragrouter/pipelines/graph/pipeline.py` | `largest_file_gb`; guard margin; `graph.extract_cache` |
+| `configs/base.yaml` | `min_free_gb: 1`, `extract_cache: true` |
+| `scripts/run_pipeline.sh` | `index100`: cache deleted, built with it off |
+| `tests/test_graph_persist.py` | Guard keeps room for a 2.5 GB temporary copy |
+| `CHANGELOG.md` | Hash for fca028a; this entry |
+
+### fca028a — Crash-safe saves; shared guards and E3 checkpoints; 100 MB phase
+
+- **Date:** 2026-11-30
+- **Branch:** `staging` (v1). The same code is on `v2-nebula`.
+- **Plan tasks:** P3.9, E1, E3
+
+**Why.** Two graphs were corrupted by saves cut short: v1's 40 MB graph when the disk quota filled
+(Nov 29), and v2's 30 MB graph when a job hit the 2-hour limit (Nov 30). LightRAG overwrites each
+store in place, so an interrupted write leaves a truncated or empty file. Plan from here (team,
+Nov 30): both versions to 50 MB with all experiments, then v1 to 100 MB and v2 to 70 MB (100 if
+time allows), so every remaining build must survive interruptions.
+
+**Crash-safe saves.** `make_saves_atomic()` wraps LightRAG's JSON stores (`json_kv_impl`,
+`json_doc_status_impl`), the NetworkX graph and nano-vectordb so each writes `<file>.tmp` and then
+renames it over the old file. A save cut short leaves the previous complete file. `ragrouter
+preflight` has a new `saves` check that fails if the installed LightRAG doesn't take the patch.
+
+**Document-status record saved last.** LightRAG's record of processed documents is held back for
+the whole batch, then written after every other store. If the batch fails or a save is cut short,
+the record is still the old one, so the batch's documents are processed again on resume rather
+than marked done while missing from the graph.
+
+**Both guards in both branches.** The disk guard (v1) and the time budget (v2) are now in one
+`pipeline.py`, used by both: v1 sets no deadline, v2 sets `graph.home_quota_gb: 100` and
+`min_free_gb: 10`. E3's checkpoints (v2) are in v1 too, so a crash during E3 loses at most one chunk.
+
+**v1 only.** `min_free_gb` 3 -> 4, because a crash-safe save briefly needs room for one more copy of
+the largest store (about 1.6 GB at 50 MB). New phase `index100` grows the 50 MB graph to 100 MB in
+place, keeping its record in `results/graph50_progress.jsonl`. Run it only after E3 at 50 MB.
+
+| File | Change |
+|---|---|
+| `ragrouter/pipelines/graph/pipeline.py` | Crash-safe saves, status saved last, deadline, disk guard |
+| `ragrouter/preflight.py` | `saves` check |
+| `ragrouter/experiments/e3.py` | Checkpoints and resume |
+| `configs/base.yaml` | `min_free_gb: 4` |
+| `scripts/run_pipeline.sh` | `index100` |
+| `tests/test_graph_persist.py`, `tests/test_e3_resume.py` | Atomic write, save order, failed batch, quota, E3 resume |
+| `CHANGELOG.md` | Hash for e277d82; this entry |
+
+**Verified offline:** 20 tests across the graph build, E3 resume, preflight and generation settings.
+
+### e277d82 — Disk quota filled: 40 MB graph lost and rebuilt; quota guard; 50 MB grows in place
+
+- **Date:** 2026-11-29
+- **Branch:** `staging` (v1, ecetesla4)
+- **Plan tasks:** P3.9, E1
+
+**What happened.** The 30 MB graph finished at about 14:22 Nov 28 (215 batches, 1,527 min for the
+`index30` phase). The 40 MB step, started from a copy of it, ran at about 72 minutes per batch of
+about 900 KB (1.3 h per MB, the same as at 30 MB). At about 03:13 Nov 29, 9 of its 11 batches done,
+the 20 GB home quota filled: `OSError: [Errno 122] Disk quota exceeded` while recording batch 225.
+
+| Use of the 20 GB quota | Size |
+|---|---|
+| vLLM environment | 6.4 GB |
+| Hugging Face cache (incl. an unused Qwen3-0.6B, 1.5 GB) | 5.5 GB |
+| Graphs: 10 / 30 / 40 MB | 0.7 / 2.2 / 2.9 GB |
+| Project environment | 1.5 GB |
+
+**Damage.** The save before it had been cut short: `graph_chunk_entity_relation.graphml` in the 40 MB
+folder ended mid-file (XML parse error at line 2,023,036). The 11 JSON stores were intact. The plan
+was to keep the 1.6 GB extraction cache and replay the 9 batches from it. But the quota was so full
+that creating the folder to hold it failed, the next command deleted the broken folder, and the
+cache and the 40 MB cost record were lost with it. About 11 hours of GPU work are redone.
+
+**Recovery (09:35 Nov 29).** The intact 30 MB graph (256,531 nodes) was moved to become the 40 MB
+starting point, and its record saved as `results/graph30_progress.jsonl` (E1's 30 MB point is also
+in the `index30` results folder). The unused Qwen3-0.6B and `~/v2-data.tar.gz` were deleted: 16 of
+20 GB used. Slice checksums checked unchanged. `index40` restarted: all 11 batches, about 14 hours,
+due about 23:30 Nov 29. E1's 40 MB cost comes from this one complete build.
+
+**Fixes**
+
+- **Quota guard:** before each batch the graph build checks `du ~` against `graph.home_quota_gb`
+  (20) and stops cleanly, with exit code 75, if less than `graph.min_free_gb` (3) would be left.
+  Finished batches are already saved, so free space and rerun the same phase.
+- **`index50` grows in place:** it saves the 40 MB record to `results/graph40_progress.jsonl` and
+  moves the finished 40 MB graph to 50 MB rather than copying it, since two copies don't fit. v1's
+  E3 then runs at 10 MB and 50 MB.
+- **Waiter:** the overnight command that was to start `slice50 index50` matched its own command
+  line in `pgrep` and never started. It did no harm. Anchor the pattern so it matches only the run:
+  `pgrep -u $USER -f "^bash scripts/run_pipeline.sh"`.
+
+| File | Change |
+|---|---|
+| `ragrouter/pipelines/graph/pipeline.py` | `check_disk` before each batch |
+| `configs/base.yaml` | `graph.home_quota_gb: 20`, `graph.min_free_gb: 3` |
+| `scripts/run_pipeline.sh` | `index50` moves the 40 MB graph and keeps its record |
+| `tests/test_graph_persist.py` | Quota guard test |
+| `CHANGELOG.md` | Hash for 853f579; this entry |
+
+**Verified offline:** the guard stops at 18.5 of 20 GB, continues at 15 GB, and does nothing without
+a quota; the persistence tests pass.
+
+### 853f579 — 50 MB step prepared; note on one interrupted batch
 
 - **Date:** 2026-11-27
 - **Branch:** `staging`

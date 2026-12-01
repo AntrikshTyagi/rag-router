@@ -8,6 +8,7 @@ pass `usage=` and the call is added to it as well as to the client-wide total.
 from __future__ import annotations
 
 import asyncio
+import os
 import random
 import re
 
@@ -16,16 +17,20 @@ from ..types import Usage
 
 class LLM:
     def __init__(self, base_url: str, model: str, api_key: str = "EMPTY", temperature: float = 0.0,
-                 timeout_s: float = 600.0, seed: int = 0, top_p: float = 1.0,
-                 presence_penalty: float = 0.0, chat_template_kwargs: dict | None = None):
+                 timeout_s: float = 600.0, seed: int | None = 0, top_p: float | None = 1.0,
+                 presence_penalty: float | None = 0.0, chat_template_kwargs: dict | None = None,
+                 extra_body: dict | None = None, max_retries: int = 2):
         from openai import AsyncOpenAI
 
         self.model, self.temperature, self.seed = model, temperature, seed
         self.top_p, self.presence_penalty = top_p, presence_penalty
         # vLLM-specific: passed to the model's chat template. For Qwen3 this carries
         # enable_thinking=False, without which every reply starts with a <think> block.
-        self.extra_body = {"chat_template_kwargs": dict(chat_template_kwargs)} if chat_template_kwargs else None
-        self.client = AsyncOpenAI(base_url=base_url, api_key=api_key, timeout=timeout_s)
+        body = dict(extra_body or {})
+        if chat_template_kwargs:
+            body["chat_template_kwargs"] = dict(chat_template_kwargs)
+        self.extra_body = body or None
+        self.client = AsyncOpenAI(base_url=base_url, api_key=api_key, timeout=timeout_s, max_retries=max_retries)
         self.total = Usage()
 
     def request_kwargs(self, messages: list[dict], max_tokens: int, temperature: float | None = None) -> dict:
@@ -33,6 +38,7 @@ class LLM:
         kw = dict(model=self.model, messages=messages, max_tokens=max_tokens, seed=self.seed,
                   temperature=self.temperature if temperature is None else temperature,
                   top_p=self.top_p, presence_penalty=self.presence_penalty)
+        kw = {k: v for k, v in kw.items() if v is not None}  # a dropped setting (judge.drop_params) is not sent
         if self.extra_body:
             kw["extra_body"] = self.extra_body
         return kw
@@ -97,7 +103,23 @@ def llm_kwargs(cfg: dict, section: str = "llm") -> dict:
     c = {**{k: cfg["llm"].get(k) for k in keys}, **{k: sec[k] for k in keys if sec.get(k) not in ("", None)}}
     g = cfg["generation"]
     ctk = sec["chat_template_kwargs"] if "chat_template_kwargs" in sec else g.get("chat_template_kwargs")
-    return dict(base_url=c["base_url"], model=c["model"], api_key=c.get("api_key") or "EMPTY",
-                temperature=g["temperature"], timeout_s=c.get("timeout_s") or 600.0, seed=cfg.get("seed", 0),
-                top_p=g.get("top_p", 1.0), presence_penalty=g.get("presence_penalty", 0.0),
-                chat_template_kwargs=ctk)
+    api_key = c.get("api_key") or "EMPTY"
+    if sec.get("api_key_file"):  # a key kept out of the repo, e.g. ~/.judge_api_key (mode 600)
+        path = os.path.expanduser(sec["api_key_file"])
+        if not os.path.isfile(path):
+            raise SystemExit(f"{section}.api_key_file: {path} does not exist (see scripts/judge_check.py)")
+        with open(path) as f:
+            api_key = f.read().strip()
+        if not api_key:
+            raise SystemExit(f"{section}.api_key_file: {path} is empty")
+    kw = dict(base_url=c["base_url"], model=c["model"], api_key=api_key,
+              temperature=g["temperature"], timeout_s=c.get("timeout_s") or 600.0, seed=cfg.get("seed", 0),
+              top_p=g.get("top_p", 1.0), presence_penalty=g.get("presence_penalty", 0.0),
+              chat_template_kwargs=ctk)
+    for p in sec.get("drop_params") or ():  # settings an external API may reject (e.g. seed)
+        kw[p] = None
+    if sec.get("extra_body"):
+        kw["extra_body"] = dict(sec["extra_body"])
+    if sec.get("max_retries") is not None:
+        kw["max_retries"] = int(sec["max_retries"])
+    return kw

@@ -11,12 +11,27 @@ Outputs in the run folder:
   contexts.jsonl     retrieved contexts (for RAGAS)
   judge_pairs.jsonl  both answers and the judge's per-criterion verdicts for global questions
 Answers are stored, so scoring can be redone without the GPU: `ragrouter e3 --rescore`.
+
+Resumable (v2, 2-hour gpu-submit jobs): questions are answered in chunks, and each finished chunk
+is appended to results/partial_e3_<slice>_<key>/rows.jsonl. A rerun with the same questions
+continues in the same run folder and skips what is done. With RAGROUTER_DEADLINE set, the run
+pauses (exit 75) before a chunk, or the judging, that would not finish in time.
+
+Judging: with judge.deferred (v2 on nebula21, where the GPU holds one model at a time) E3 only
+answers and marks the run "judge": "pending"; `ragrouter e3-judge`, run in a job that serves the
+judge model, judges every pending run and rewrites its tables. Otherwise E3 judges inline.
+Verdicts are checkpointed either way (verdicts.jsonl).
 """
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
+import shutil
+import time
+from pathlib import Path
 
-from ..config import finish_run, latest_run, reference_slice, start_run
+from ..config import finish_run, latest_run, load_summary, reference_slice, start_run
 from ..data.io import load_queries, read_jsonl, write_jsonl
 from ..eval import judge as J
 from ..eval.metrics import bootstrap_ci, gold_recall, mean_std, percentiles, score
@@ -26,6 +41,14 @@ from ..logschema import FILE_NAME
 from .common import enrich, warn_if_uncalibrated
 
 POLICY_OF = {"vector": "always_vector", "graph": "always_graph"}
+CHUNK = 256          # questions per checkpoint
+JUDGE_RESERVE_S = 900  # time kept for judging the global questions before a deadline
+
+
+def partial_dir(cfg: dict, slice_: str, queries) -> Path:
+    """Checkpoint folder for one slice and one exact question list."""
+    key = hashlib.sha1("\n".join(q.qid for q in queries).encode()).hexdigest()[:10]
+    return Path(cfg["paths"]["results_dir"]) / f"partial_e3_{slice_}_{key}"
 
 
 def mean_or_none(xs):
@@ -84,7 +107,23 @@ async def run(cfg: dict, slice_mb=None, splits=None, limit=None) -> dict:
     e = cfg["experiments"]["e3"]
     slice_ = reference_slice(cfg, slice_mb)
     queries = [q for q in load_queries(cfg) if not splits or q.split in splits][:limit]
-    run_dir = start_run(cfg, "e3", slice=slice_)
+    from ..pipelines.graph.pipeline import BuildPaused, deadline
+
+    pdir = partial_dir(cfg, slice_, queries)
+    pdir.mkdir(parents=True, exist_ok=True)
+    rows_file, run_file = pdir / "rows.jsonl", pdir / "run_dir.txt"
+    done = {}
+    if rows_file.exists():
+        for line in rows_file.read_text().splitlines():
+            if line.strip():
+                rec = json.loads(line)
+                done[(rec["row"]["qid"], rec["row"]["route"])] = rec
+    if run_file.exists() and Path(run_file.read_text().strip()).is_dir():
+        run_dir = Path(run_file.read_text().strip())  # continue the same run (its logs append)
+        print(f"[E3] resuming run {run_dir.name}: {len(done)} of {2 * len(queries)} answers done", flush=True)
+    else:
+        run_dir = start_run(cfg, "e3", slice=slice_)
+        run_file.write_text(str(run_dir))
     warn_if_uncalibrated(cfg)
     llm = build_llm(cfg)
     svc = await build_service(cfg, slice_, list(POLICY_OF.values()), run_dir.name, run_dir / FILE_NAME, llm=llm)
@@ -94,43 +133,179 @@ async def run(cfg: dict, slice_mb=None, splits=None, limit=None) -> dict:
         async with sem:
             return await svc.query(q.question, policy, q.qid, q.qtype, with_contexts=True)
 
-    rows, contexts, answer = [], [], {}
+    stop_at, last = deadline(), None
     for route, policy in POLICY_OF.items():
-        print(f"[E3] {slice_}: {route} route answering {len(queries)} questions", flush=True)
-        results = await asyncio.gather(*(ask(q, policy) for q in queries))
-        for q, (log, ctx) in zip(queries, results):
-            row = enrich(log, q, cfg)
-            row["route"] = route  # a failed request has no route in its log; keep it attributed here
-            rows.append(add_scores(row, q))
-            contexts.append({"qid": q.qid, "route": route, "contexts": ctx})
-            answer[(q.qid, route)] = log.answer
+        todo = [q for q in queries if (q.qid, route) not in done]
+        print(f"[E3] {slice_}: {route} route answering {len(todo)} of {len(queries)} questions", flush=True)
+        for i in range(0, len(todo), CHUNK):
+            chunk = todo[i : i + CHUNK]
+            if stop_at is not None and last is not None and time.time() + 1.5 * last > stop_at:
+                await svc.close()
+                raise BuildPaused(f"[E3] pausing: {len(done)} of {2 * len(queries)} answers saved")
+            t0 = time.time()
+            results = await asyncio.gather(*(ask(q, policy) for q in chunk))
+            with rows_file.open("a") as f:
+                for q, (log, ctx) in zip(chunk, results):
+                    row = enrich(log, q, cfg)
+                    row["route"] = route  # a failed request has no route in its log; keep it attributed here
+                    rec = {"row": add_scores(row, q), "ctx": ctx, "answer": log.answer}
+                    done[(q.qid, route)] = rec
+                    f.write(json.dumps(rec, default=str) + "\n")
+            last = time.time() - t0
+            print(f"    {route}: {min(i + CHUNK, len(todo))}/{len(todo)} in {last:.0f} s", flush=True)
     await svc.close()
 
+    rows, contexts, answer = [], [], {}
+    for route in POLICY_OF:
+        for q in queries:
+            rec = done[(q.qid, route)]
+            rows.append(rec["row"])
+            contexts.append({"qid": q.qid, "route": route, "contexts": rec["ctx"]})
+            answer[(q.qid, route)] = rec["answer"]
     # Global questions have no gold answer: judge vector (a) against graph (b).
-    judge_llm, judge = build_llm(cfg, "judge"), J.mock_judge_pair if cfg.get("mock") else J.judge_pair
     globals_ = [q for q in queries if q.qtype == "global"]
-    print(f"[E3] judging {len(globals_)} global questions", flush=True)
-
-    async def judge_one(q):
-        async with sem:
-            return await judge(judge_llm, q.question, answer[(q.qid, "vector")], answer[(q.qid, "graph")],
-                               (cfg.get("judge") or {}).get("max_tokens", 200))
-
-    verdicts = dict(zip((q.qid for q in globals_), await asyncio.gather(*(judge_one(q) for q in globals_))))
-    winner = {qid: {"a": "vector", "b": "graph", "tie": "tie"}[J.overall(v)] for qid, v in verdicts.items()}
-    for r in rows:
-        if r["qid"] in verdicts:
-            r["judge"], r["judge_winner"] = verdicts[r["qid"]], winner[r["qid"]]
+    if deferred_judge(cfg):
+        # The judge is another model, served in its own job (`ragrouter e3-judge`, phase `judge`).
+        verdicts, judged_by = {}, PENDING if globals_ else None
+        print(f"[E3] answers done; {len(globals_)} global questions wait for `ragrouter e3-judge`", flush=True)
+    else:
+        if stop_at is not None and time.time() + JUDGE_RESERVE_S > stop_at:
+            raise BuildPaused("[E3] pausing before judging: every answer is saved")
+        judge_llm = build_llm(cfg, "judge")
+        items = [(q.qid, q.question, answer[(q.qid, "vector")], answer[(q.qid, "graph")]) for q in globals_]
+        verdicts = await judge_items(cfg, judge_llm, items, pdir / "verdicts.jsonl", stop_at)
+        judged_by = getattr(judge_llm, "model", None)
+    attach_verdicts(rows, verdicts)
 
     write_jsonl(run_dir / "answers.jsonl", rows)
     write_jsonl(run_dir / "contexts.jsonl", contexts)
     write_jsonl(run_dir / "judge_pairs.jsonl", [
         {"qid": q.qid, "question": q.question, "split": q.split, "vector": answer[(q.qid, "vector")],
-         "graph": answer[(q.qid, "graph")], "judge": verdicts[q.qid], "judge_winner": winner[q.qid]} for q in globals_])
-    summary = {"slice": slice_, "n_questions": len(queries), **summarize(rows, cfg, e["bootstrap"])}
+         "graph": answer[(q.qid, "graph")], "judge": verdicts.get(q.qid), "judge_winner": winner_of(verdicts.get(q.qid))}
+        for q in globals_])
+    summary = {"slice": slice_, "n_questions": len(queries), "judge": judged_by,
+               **summarize(rows, cfg, e["bootstrap"])}
     finish_run(run_dir, summary)
+    shutil.rmtree(pdir, ignore_errors=True)  # finished: the run folder holds everything
     show(summary)
     return summary
+
+
+# --------------------------------------------------------------------------- judging
+PENDING = "pending"  # summary["judge"] of a run whose global questions are not judged yet
+
+
+def deferred_judge(cfg: dict) -> bool:
+    """judge.deferred: the judge model is served in a separate job, after the answers (v2, one GPU)."""
+    return bool((cfg.get("judge") or {}).get("deferred")) and not cfg.get("mock")
+
+
+def winner_of(verdict: dict | None) -> str | None:
+    return None if verdict is None else {"a": "vector", "b": "graph", "tie": "tie"}[J.overall(verdict)]
+
+
+def attach_verdicts(rows: list[dict], verdicts: dict) -> None:
+    for r in rows:
+        if r["qid"] in verdicts:
+            r["judge"], r["judge_winner"] = verdicts[r["qid"]], winner_of(verdicts[r["qid"]])
+
+
+async def judge_items(cfg: dict, judge_llm, items, vfile: Path, stop_at=None) -> dict:
+    """{qid: verdict} for items (qid, question, vector answer, graph answer). Each verdict is appended
+    to `vfile` as it arrives and reused on a rerun, so a pause or an outage loses nothing."""
+    from ..pipelines.graph.pipeline import BuildPaused
+
+    jcfg = cfg.get("judge") or {}
+    judge = J.mock_judge_pair if cfg.get("mock") else J.judge_pair
+    verdicts = {}
+    if vfile.exists():
+        for line in vfile.read_text().splitlines():
+            if line.strip():
+                rec = json.loads(line)
+                verdicts[rec["qid"]] = rec["verdict"]
+    todo = [it for it in items if it[0] not in verdicts]
+    print(f"[E3] judging {len(todo)} of {len(items)} global questions with {getattr(judge_llm, 'model', '?')}",
+          flush=True)
+    judge_sem = asyncio.Semaphore(jcfg.get("concurrency") or
+                                  ((cfg.get("experiments") or {}).get("e3") or {}).get("concurrency") or 8)
+    waits = [30, 60, 120, 240, 480]  # on top of the client's own retries (judge.max_retries)
+
+    async def judge_one(qid, question, a, b):
+        async with judge_sem:
+            for attempt in range(len(waits) + 1):
+                if stop_at is not None and time.time() > stop_at:
+                    raise BuildPaused(f"[E3] pausing during judging: {len(verdicts)} verdicts saved")
+                try:
+                    v = await judge(judge_llm, question, a, b, jcfg.get("max_tokens", 200))
+                    break
+                except Exception as exc:  # timeout, 5xx, rate limit: wait and try again
+                    if attempt == len(waits):
+                        raise
+                    print(f"    judge {qid}: {type(exc).__name__}: {str(exc)[:160]}; retry in {waits[attempt]} s",
+                          flush=True)
+                    await asyncio.sleep(waits[attempt])
+            verdicts[qid] = v
+            with vfile.open("a") as f:
+                f.write(json.dumps({"qid": qid, "verdict": v}) + "\n")
+            print(f"    judged {len(verdicts)}/{len(items)}", flush=True)
+
+    await asyncio.gather(*(judge_one(*it) for it in todo))
+    return verdicts
+
+
+def unfinished_e3(cfg: dict, slice_: str | None = None) -> list[Path]:
+    """Checkpoint folders of E3 runs that are still answering (on one slice, if given)."""
+    out = []
+    for d in Path(cfg["paths"]["results_dir"]).glob(f"partial_e3_{slice_ + '_' if slice_ else ''}*"):
+        rf = d / "run_dir.txt"
+        if rf.exists() and Path(rf.read_text().strip()).is_dir() and not (Path(rf.read_text().strip()) / "summary.json").exists():
+            out.append(d)
+    return out
+
+
+async def judge_pending(cfg: dict) -> list[str]:
+    """`ragrouter e3-judge`: judge every finished E3 run whose global questions wait for the judge,
+    then rewrite its answers, judge pairs and summary. Run it with the judge model served."""
+    from ..config import finished_runs
+    from ..pipelines.graph.pipeline import BuildPaused, deadline
+
+    pending = [d for d in finished_runs(cfg, "e3") if load_summary(d).get("judge") == PENDING]
+    waiting = unfinished_e3(cfg)
+    if not pending:
+        if waiting:  # E3 paused and is still to resume: judge after it (exit 75 keeps the job in the list)
+            raise BuildPaused("[E3-judge] nothing to judge yet; E3 still answering in " + ", ".join(d.name for d in waiting))
+        print("[E3-judge] no E3 run waits for the judge", flush=True)
+        return []
+    judge_llm = build_llm(cfg, "judge")
+    if not cfg.get("mock"):
+        served = [m.id async for m in judge_llm.client.models.list()]
+        if judge_llm.model not in served:
+            raise SystemExit(f"[E3-judge] the server at {cfg['judge'].get('base_url')} serves {served}, not the judge "
+                             f"{judge_llm.model}. Run this phase in a judge job (scripts/nebula_job.sh judge).")
+    stop_at, done = deadline(), []
+    for run_dir in pending:
+        pairs = read_jsonl(run_dir / "judge_pairs.jsonl")
+        print(f"[E3-judge] {run_dir.name}: {len(pairs)} global questions", flush=True)
+        verdicts = await judge_items(cfg, judge_llm, [(p["qid"], p["question"], p["vector"], p["graph"]) for p in pairs],
+                                     run_dir / "verdicts.jsonl", stop_at)
+        rows = read_jsonl(run_dir / "answers.jsonl")
+        attach_verdicts(rows, verdicts)
+        for p in pairs:
+            p["judge"], p["judge_winner"] = verdicts[p["qid"]], winner_of(verdicts[p["qid"]])
+        write_jsonl(run_dir / "answers.jsonl", rows)
+        write_jsonl(run_dir / "judge_pairs.jsonl", pairs)
+        old = load_summary(run_dir)
+        # Tables are recomputed with the settings the E3 run itself used (its stored config).
+        run_cfg = json.loads((run_dir / "config.json").read_text()) if (run_dir / "config.json").exists() else cfg
+        e3cfg = (run_cfg.get("experiments") or {}).get("e3") or (cfg.get("experiments") or {}).get("e3") or {}
+        summary = {**old, "judge": judge_llm.model, **summarize(rows, run_cfg, e3cfg.get("bootstrap", 1000))}
+        finish_run(run_dir, summary)
+        show(summary)
+        done.append(run_dir.name)
+    if waiting:
+        print("[E3-judge] note: E3 is still answering in " + ", ".join(d.name for d in waiting)
+              + "; run this phase again after it finishes", flush=True)
+    return done
 
 
 def rescore(cfg: dict, slice_mb=None) -> dict:
@@ -145,6 +320,7 @@ def rescore(cfg: dict, slice_mb=None) -> dict:
         if (src / name).exists():
             (run_dir / name).write_bytes((src / name).read_bytes())
     summary = {"slice": slice_, "rescored_from": src.name, "n_questions": len(rows) // 2,
+               "judge": load_summary(src).get("judge"),
                **summarize(rows, cfg, cfg["experiments"]["e3"]["bootstrap"])}
     finish_run(run_dir, summary)
     show(summary)

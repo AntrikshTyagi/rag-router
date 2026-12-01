@@ -58,11 +58,28 @@ def test_thinking_is_off_and_every_setting_is_sent(monkeypatch):
 
 def test_judge_can_drop_the_vllm_only_switch():
     cfg = load_config(BASE)
+    cfg["judge"] = {"model": "", "base_url": "", "max_tokens": 200}  # empty judge: reuse `llm`
     assert llm_kwargs(cfg, "judge")["chat_template_kwargs"] == {"enable_thinking": False}
     cfg["judge"] = {**cfg["judge"], "model": "other-judge", "chat_template_kwargs": {}}
     kw = llm_kwargs(cfg, "judge")
     assert kw["model"] == "other-judge" and not kw["chat_template_kwargs"]
     assert kw["temperature"] == cfg["generation"]["temperature"]
+
+
+def test_external_judge_reads_key_file_and_drops_params(tmp_path):
+    cfg = load_config(BASE)
+    key = tmp_path / "key"
+    key.write_text("secret-123\n")
+    cfg["judge"] = {"base_url": "https://generativelanguage.googleapis.com/v1beta/openai/", "model": "gemini-x",
+                    "api_key_file": str(key), "chat_template_kwargs": {}, "drop_params": ["seed", "presence_penalty"]}
+    kw = llm_kwargs(cfg, "judge")
+    assert kw["api_key"] == "secret-123" and kw["seed"] is None and kw["presence_penalty"] is None
+    assert kw["model"] == cfg["judge"]["model"] and "googleapis" in kw["base_url"]
+    sent = LLM.__new__(LLM)
+    sent.model, sent.temperature, sent.seed, sent.top_p, sent.presence_penalty = "m", 0.0, None, 1.0, None
+    sent.extra_body = {"reasoning_effort": "none"}
+    req = sent.request_kwargs([{"role": "user", "content": "q"}], 10)
+    assert "seed" not in req and "presence_penalty" not in req and req["extra_body"] == {"reasoning_effort": "none"}
 
 
 def test_system_prompt_comes_from_config():

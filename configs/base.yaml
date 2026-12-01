@@ -46,13 +46,17 @@ generation:
     If the question asks about themes or patterns across many documents, reply with a concise summary.
     If the context does not contain the answer, reply: unknown
 
-judge:                                # DECIDE: leave empty to reuse `llm`; a different or
-  base_url: ""                        # larger model avoids the generator judging itself
-  model: ""
-  max_tokens: 200                     # one verdict and reason per criterion (P5.3)
-  # chat_template_kwargs: {}          # uncomment if the judge is not served by vLLM: the
-                                      # default (generation's) only makes sense for vLLM models
-
+judge:                                # a different model family from the generator, so no model judges
+  base_url: http://localhost:8000/v1  # itself; served in its own job (nebula_job.sh judge), as the GPU
+  model: openai/gpt-oss-20b           # holds one model at a time. Same judge for v1 and v2.
+  deferred: true                      # E3 answers only; `ragrouter e3-judge` (phase `judge`) judges
+  chat_template_kwargs: {}            # Qwen's enable_thinking switch does not apply to gpt-oss
+  extra_body: {reasoning_effort: low} # gpt-oss reasons before answering; low keeps it short
+  max_tokens: 2048                    # reasoning + verdict and reason per criterion (P5.3)
+  concurrency: 32                     # local server: no rate limits
+  timeout_s: 600
+  # External API instead (e.g. Gemini): base_url, model, api_key_file: ~/.judge_api_key,
+  # drop_params: [seed, presence_penalty], max_retries: 8, deferred: false. See judge_check.py.
 question_gen:                         # P1.9 and P1.11; not on either answering route
   temperature: 0.7                    # global questions need variety; deliberately not 0
   max_tokens: 500                     # personas, tasks and global questions
@@ -86,6 +90,12 @@ graph:                                # LightRAG
   workers: 8                          # parallel LLM calls; the 16k-window server holds about 30k
                                       # tokens of context cache, so more workers would only queue
   insert_batch: 50                    # documents per checkpointed batch
+  home_quota_gb: 20                   # ecetesla4's home quota. Before each batch the build checks
+  min_free_gb: 1                      # `du ~` and stops cleanly if less than this, plus room for one
+                                      # more copy of the graph's largest file (a crash-safe save
+                                      # writes a temporary copy), would be left
+  extract_cache: true                 # LightRAG's extraction cache; index100 turns it off (quota)
+                                      # a full quota corrupted the 40 MB graph on 2026-11-29
   persist_per_batch: true             # save LightRAG's stores once per batch, not after every document.
                                       # Same graph; the per-document saves left the GPU idle ~45%
                                       # of the time at 110k nodes (measured 2026-11-27)

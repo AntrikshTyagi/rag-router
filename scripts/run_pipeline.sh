@@ -21,6 +21,9 @@
 # After the gate, the experiments on the reference slice (data.reference_slice_mb), in order:
 #   bash scripts/run_pipeline.sh e3 routers integration e4 e2 plots
 #   e3           every question through both routes, scored; also the router labels  P6.1 (hours)
+#   judge        E3's judge (gpt-oss-20b) for every E3 run marked pending; in a job of its own,
+#                after e3 and before routers/e4 (they wait, exit 75, until it has run)
+#   judgecheck   one test judgement against the served judge model
 #   routers      heuristic thresholds and the learned router, on train/val only    P6.5 - P6.10
 #   integration  50 mixed questions through every policy                            P4.10
 #   e4           every policy on both workloads, offline then under load            E4
@@ -32,7 +35,8 @@
 #   For the whole 10 -> 30 -> 40 chain in one go:  bash scripts/run_pipeline.sh slice40 index30 index40
 #   slice50      add the 50 MB slice; fails if the 10, 30 or 40 MB slice changed (CPU, minutes)
 #   trim30       free disk: delete the 30 MB graph except progress.jsonl, once E1 has its 30 MB point
-#   index50      grow the graph from 40 to 50 MB, from a copy of the finished 40 MB graph (~13 h)
+#   index50      grow the 40 MB graph to 50 MB in place (~13 h)
+#   index100     grow the 50 MB graph to 100 MB in place, after E3 at 50 MB (~3 days)
 #   After 40 MB finishes:  bash scripts/run_pipeline.sh slice50 trim30 index50
 #   index30      grow the graph from 10 to 30 MB with the same settings, for E1 (days). Starts
 #                from a copy of the finished 10 MB graph; rerun the same phase to continue after
@@ -68,6 +72,8 @@ phase_index10() { "$RR" --set experiments.e1.graph_repeats=1 e1 --slices 10; }
 phase_resume10() { "$RR" e1 --slices 10 --pipelines graph --resume; }
 phase_gate() { "$RR" scale-gate; }
 phase_e3() { "$RR" e3; }
+phase_judge() { "$RR" e3-judge; }   # needs the judge model served: a job of its own (nebula_job.sh judge)
+phase_judgecheck() { "$ENV/bin/python" scripts/judge_check.py; }
 phase_routers() { "$RR" train-router; }
 phase_integration() { "$RR" integration-test; }
 phase_e4() { "$RR" e4; }
@@ -141,15 +147,34 @@ phase_trim30() {
   find "$dir" -mindepth 1 ! -name progress.jsonl -delete || return 1
   echo "kept $dir/progress.jsonl; home now uses $(du -sh "$HOME" 2>/dev/null | cut -f1)"
 }
+# Grows the 40 MB graph in place (moved, not copied): two copies don't fit the 20 GB quota.
+# The 40 MB graph is then gone; E3 runs at 10 MB and 50 MB. The 40 MB cost record is kept in results/.
 phase_index50() {
   local src=artifacts/indexes/graph/40MB dst=artifacts/indexes/graph/50MB
   if [[ ! -f "$dst/progress.jsonl" ]]; then
     read -r done want <<< "$(graph_progress 40)"
     [[ "$done" -eq "$want" ]] || { echo "the 40 MB graph is not finished ($done of $want documents)"; return 1; }
-    echo "starting 50 MB from a copy of the 40 MB graph ($(du -sh "$src" | cut -f1)); home uses $(du -sh "$HOME" 2>/dev/null | cut -f1)"
-    rm -rf "$dst" && cp -r "$src" "$dst" || return 1
+    cp "$src/progress.jsonl" results/graph40_progress.jsonl || return 1
+    echo "growing the 40 MB graph to 50 MB in place ($(du -sh "$src" | cut -f1)); home uses $(du -sh "$HOME" 2>/dev/null | cut -f1)"
+    mv "$src" "$dst" || return 1
   fi
   "$RR" e1 --slices 50 --pipelines graph --resume   # skips the 40 MB documents; cost is cumulative
+}
+# Grows the 50 MB graph to 100 MB in place, like index50. Run it only after E3 at 50 MB: the
+# 50 MB graph is gone afterwards. Its cost record is kept in results/.
+phase_index100() {
+  local src=artifacts/indexes/graph/50MB dst=artifacts/indexes/graph/100MB
+  if [[ ! -f "$dst/progress.jsonl" ]]; then
+    read -r done want <<< "$(graph_progress 50)"
+    [[ "$done" -eq "$want" ]] || { echo "the 50 MB graph is not finished ($done of $want documents)"; return 1; }
+    cp "$src/progress.jsonl" results/graph50_progress.jsonl || return 1
+    echo "growing the 50 MB graph to 100 MB in place ($(du -sh "$src" | cut -f1)); home uses $(du -sh "$HOME" 2>/dev/null | cut -f1)"
+    mv "$src" "$dst" || return 1
+    # The extraction cache (1.9 GB at 50 MB) would not fit beside a 100 MB graph in the 20 GB quota.
+    # Crash-safe saves make it unnecessary: a crash costs at most one batch.
+    rm -f "$dst/kv_store_llm_response_cache.json"
+  fi
+  "$RR" --set graph.extract_cache=false e1 --slices 100 --pipelines graph --resume   # skips the 50 MB documents
 }
 # CPU-bound; run after the GPU phases so it can't disturb their latency measurements.
 phase_vecscale() { "$RR" --set experiments.e1.vector_repeats=1 e1 --slices 30,40,100 --pipelines vector; }

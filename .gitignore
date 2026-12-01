@@ -7,3 +7,6 @@ artifacts*/
 results*/
 # Local exports of the project status report (the live copy is the shared doc)
 *Project_Status_Report*
+
+# docs/results/ holds the written-up results (Markdown), not run outputs
+!docs/results/
