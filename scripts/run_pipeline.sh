@@ -35,20 +35,27 @@
 #   For the whole 10 -> 30 -> 40 chain in one go:  bash scripts/run_pipeline.sh slice40 index30 index40
 #   slice50      add the 50 MB slice; fails if the 10, 30 or 40 MB slice changed (CPU, minutes)
 #   trim30       free disk: delete the 30 MB graph except progress.jsonl, once E1 has its 30 MB point
-#   index50      grow the 40 MB graph to 50 MB in place (~13 h)
-#   index100     grow the 50 MB graph to 100 MB in place, after E3 at 50 MB (~3 days)
+#   index50      grow the graph from 40 to 50 MB, from a copy of the finished 40 MB graph (~13 h)
+#   index100     v2 stretch: grow the graph from 50 to 100 MB
 #   After 40 MB finishes:  bash scripts/run_pipeline.sh slice50 trim30 index50
 #   index30      grow the graph from 10 to 30 MB with the same settings, for E1 (days). Starts
 #                from a copy of the finished 10 MB graph; rerun the same phase to continue after
 #                an interrupt. Stop it with Ctrl+C whenever needed: every batch is in
 #                progress.jsonl, so the cost per MB so far is still measured
 #
+# v2 on ece-nebula21 (inside gpu-submit jobs, see scripts/nebula_job.sh):
+#   verify       check the slices copied from v1: nesting, gold documents, checksums
+#   vec10        the 10 MB vector index only (CPU, minutes)
+#   vec30, vec50 the 30 / 50 MB vector index (CPU), needed by E3 at that size
+#   e3_30, e3_40, e3_50   E3 at a larger slice (test split summary; the reference slice is 10 MB)
+#   graph10      the 10 MB graph, resumable; pauses with exit code 75 before the job's time runs out
+#
 # The 10 MB graph build checkpoints every batch. If it is interrupted, finish it with
 #   bash scripts/run_pipeline.sh resume10 gate
 # Logs and a short report go to ~/gpu_reports/run_<time>/.
 set -uo pipefail
 
-cd "$(dirname "$0")/.."
+cd "${REPO:-$(dirname "$0")/..}"   # REPO: run in another checkout (v1 on nebula21)
 ENV="${PROJ_ENV:-$HOME/proj-env}"
 RR="$ENV/bin/ragrouter"
 STAMP="$(date +%Y%m%d_%H%M%S)"
@@ -69,9 +76,48 @@ phase_global() {
 }
 # One graph build at 10 MB is enough for the gate; E1's other two repeats can follow later.
 phase_index10() { "$RR" --set experiments.e1.graph_repeats=1 e1 --slices 10; }
+phase_verify() { "$RR" verify; }   # v2: checks the data copied from v1 (no downloads)
+phase_vec10() { "$RR" e1 --slices 10 --pipelines vector; }
+phase_graph10() { "$RR" --set experiments.e1.graph_repeats=1 e1 --slices 10 --pipelines graph --resume; }
 phase_resume10() { "$RR" e1 --slices 10 --pipelines graph --resume; }
 phase_gate() { "$RR" scale-gate; }
-phase_e3() { "$RR" e3; }
+# E3 refuses to start without the frozen global questions: they change E3's question list, so
+# adding them later would mean running E3 again from the start. ALLOW_NO_GLOBAL=1 overrides.
+require_global() {
+  local n
+  n=$("$ENV/bin/python" -c "from ragrouter.config import load_config; from ragrouter.data.io import load_queries; print(sum(q.qtype == 'global' for q in load_queries(load_config('configs/base.yaml'))))") || return 1
+  [[ "$n" -gt 0 || "${ALLOW_NO_GLOBAL:-0}" == "1" ]] || { echo "no global questions yet: run freeze-global first (P1.10)"; return 1; }
+  echo "global questions: $n"
+}
+phase_e3() { require_global && "$RR" e3; }
+phase_e3_30() { require_global && "$RR" e3 --slice 30 --splits test; }
+phase_e3_40() { require_global && "$RR" e3 --slice 40 --splits test; }
+phase_e3_50() { require_global && "$RR" e3 --slice 50 --splits test; }
+# v2, Nov 30: 30MB_broken turned out complete (the stopped job's build finished its save after the
+# repeat job had failed on it): all stores load and LightRAG's processed-document record matches
+# progress.jsonl exactly (8,682 documents). Put it back as the 30 MB graph, keeping the partial rebuild
+# aside. Runs inside a job, so no other job can be using the folder. Checks again before moving.
+phase_swap30() {
+  local G=artifacts/indexes/graph
+  [[ -d $G/30MB_broken ]] || { echo "no 30MB_broken: nothing to swap"; return 0; }
+  "$ENV/bin/python" - "$G/30MB_broken" <<'PY' || return 1
+import glob, json, sys
+d = sys.argv[1]
+for f in glob.glob(d + "/*.json"):
+    json.load(open(f))
+import networkx as nx
+g = nx.read_graphml(d + "/graph_chunk_entity_relation.graphml")
+prog = {i for l in open(d + "/progress.jsonl") for i in json.loads(l)["doc_ids"]}
+st = json.load(open(d + "/kv_store_doc_status.json"))
+done = {k for k, v in st.items() if str(v.get("status", "")).lower().endswith("processed")}
+print(f"30MB_broken: {g.number_of_nodes()} nodes, {len(prog)} documents recorded, {len(done)} processed")
+sys.exit(0 if prog == done else 1)
+PY
+  mv $G/30MB $G/30MB_rebuild_partial && mv $G/30MB_broken $G/30MB && echo "swapped: 30MB is the first attempt again ($(wc -l < $G/30MB/progress.jsonl) batches)"
+}
+phase_genglobal2() { "$RR" gen-global-topics; }   # round 2 of global question candidates (P1.9)
+phase_vec30() { "$RR" --set experiments.e1.vector_repeats=1 e1 --slices 30 --pipelines vector; }
+phase_vec50() { "$RR" --set experiments.e1.vector_repeats=1 e1 --slices 50 --pipelines vector; }
 phase_judge() { "$RR" e3-judge; }   # needs the judge model served: a job of its own (nebula_job.sh judge)
 phase_judgecheck() { "$ENV/bin/python" scripts/judge_check.py; }
 phase_routers() { "$RR" train-router; }
@@ -147,34 +193,26 @@ phase_trim30() {
   find "$dir" -mindepth 1 ! -name progress.jsonl -delete || return 1
   echo "kept $dir/progress.jsonl; home now uses $(du -sh "$HOME" 2>/dev/null | cut -f1)"
 }
-# Grows the 40 MB graph in place (moved, not copied): two copies don't fit the 20 GB quota.
-# The 40 MB graph is then gone; E3 runs at 10 MB and 50 MB. The 40 MB cost record is kept in results/.
 phase_index50() {
   local src=artifacts/indexes/graph/40MB dst=artifacts/indexes/graph/50MB
   if [[ ! -f "$dst/progress.jsonl" ]]; then
     read -r done want <<< "$(graph_progress 40)"
     [[ "$done" -eq "$want" ]] || { echo "the 40 MB graph is not finished ($done of $want documents)"; return 1; }
-    cp "$src/progress.jsonl" results/graph40_progress.jsonl || return 1
-    echo "growing the 40 MB graph to 50 MB in place ($(du -sh "$src" | cut -f1)); home uses $(du -sh "$HOME" 2>/dev/null | cut -f1)"
-    mv "$src" "$dst" || return 1
+    echo "starting 50 MB from a copy of the 40 MB graph ($(du -sh "$src" | cut -f1)); home uses $(du -sh "$HOME" 2>/dev/null | cut -f1)"
+    rm -rf "$dst" && cp -r "$src" "$dst" || return 1
   fi
   "$RR" e1 --slices 50 --pipelines graph --resume   # skips the 40 MB documents; cost is cumulative
 }
-# Grows the 50 MB graph to 100 MB in place, like index50. Run it only after E3 at 50 MB: the
-# 50 MB graph is gone afterwards. Its cost record is kept in results/.
+# v2 stretch: grow the graph from 50 to 100 MB, from a copy of the finished 50 MB graph.
 phase_index100() {
   local src=artifacts/indexes/graph/50MB dst=artifacts/indexes/graph/100MB
   if [[ ! -f "$dst/progress.jsonl" ]]; then
     read -r done want <<< "$(graph_progress 50)"
     [[ "$done" -eq "$want" ]] || { echo "the 50 MB graph is not finished ($done of $want documents)"; return 1; }
-    cp "$src/progress.jsonl" results/graph50_progress.jsonl || return 1
-    echo "growing the 50 MB graph to 100 MB in place ($(du -sh "$src" | cut -f1)); home uses $(du -sh "$HOME" 2>/dev/null | cut -f1)"
-    mv "$src" "$dst" || return 1
-    # The extraction cache (1.9 GB at 50 MB) would not fit beside a 100 MB graph in the 20 GB quota.
-    # Crash-safe saves make it unnecessary: a crash costs at most one batch.
-    rm -f "$dst/kv_store_llm_response_cache.json"
+    echo "starting 100 MB from a copy of the 50 MB graph ($(du -sh "$src" | cut -f1)); home uses $(du -sh "$HOME" 2>/dev/null | cut -f1)"
+    rm -rf "$dst" && cp -r "$src" "$dst" || return 1
   fi
-  "$RR" --set graph.extract_cache=false e1 --slices 100 --pipelines graph --resume   # skips the 50 MB documents
+  "$RR" e1 --slices 100 --pipelines graph --resume   # skips the 50 MB documents; cost is cumulative
 }
 # CPU-bound; run after the GPU phases so it can't disturb their latency measurements.
 phase_vecscale() { "$RR" --set experiments.e1.vector_repeats=1 e1 --slices 30,40,100 --pipelines vector; }
@@ -182,19 +220,27 @@ phase_vecscale() { "$RR" --set experiments.e1.vector_repeats=1 e1 --slices 30,40
 echo "pipeline run $STAMP on $(hostname), commit $(git log --oneline -1)" > "$REPORT"
 echo "phases: ${PHASES[*]}" >> "$REPORT"
 SUMMARY=()
-for p in "${PHASES[@]}"; do
+FINAL=0
+for i in "${!PHASES[@]}"; do
+  p="${PHASES[$i]}"
   if ! declare -F "phase_$p" > /dev/null; then echo "unknown phase: $p" | tee -a "$REPORT"; exit 2; fi
   echo; echo "=== $p: started $(date '+%a %H:%M') ==="
   t0=$SECONDS
   "phase_$p" 2>&1 | tee "$OUT/$p.log"
   rc=${PIPESTATUS[0]}
   dt=$((SECONDS - t0))
-  status=$([[ $rc -eq 0 ]] && echo PASS || echo FAIL)
+  status=$([[ $rc -eq 0 ]] && echo PASS || { [[ $rc -eq 75 ]] && echo PAUSED || echo FAIL; })
   SUMMARY+=("$(printf '%-5s %-9s %6.1f min' "$status" "$p" "$(awk "BEGIN {print $dt / 60}")")")
   { echo; echo "=== $p: $status after $((dt / 60)) min (full log: $OUT/$p.log) ==="; tail -n 40 "$OUT/$p.log"; } >> "$REPORT"
-  if [[ $rc -ne 0 ]]; then
+  [[ $rc -eq 0 && -n "${DONE_FILE:-}" ]] && echo "$p" >> "$DONE_FILE"   # for nebula_queue.sh
+  if [[ $rc -eq 75 ]]; then
+    echo "$p PAUSED for time: rerun the same phase to continue from the last saved batch."
+    # The paused phase and every phase after it, for nebula_job.sh to queue next.
+    [[ -n "${RESUME_FILE:-}" ]] && printf '%s\n' "${PHASES[@]:$i}" > "$RESUME_FILE"
+    FINAL=75; break
+  elif [[ $rc -ne 0 ]]; then
     echo "$p FAILED: stopping here. Fix it, then rerun from this phase."
-    break
+    FINAL=1; break
   fi
 done
 { echo; echo "=== summary ==="; printf '%s\n' "${SUMMARY[@]}"; } >> "$REPORT"
@@ -204,3 +250,4 @@ printf '%s\n' "${SUMMARY[@]}"
 echo
 echo "Report: $REPORT"
 echo "Paste it back with:  cat $REPORT"
+exit "$FINAL"   # 0 all passed, 75 a build paused for time (v2 jobs chain on it), 1 a phase failed

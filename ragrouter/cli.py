@@ -9,6 +9,7 @@ Data (Phase 1)
   build-corpus          nested slices, manifests, update sets, data card
   verify                re-check the artefacts on disk
   gen-global            generate candidate global questions (then review them by hand)
+  gen-global-topics     round 2: global question candidates per news category (then review)
   freeze-global         add the reviewed global questions to the question set
   gen-update-questions  questions answerable only from the E5 update documents
 
@@ -171,7 +172,8 @@ def main(argv=None) -> None:
             else:
                 p.add_argument(f)
 
-    for name in ("prepare", "build-corpus", "verify", "gen-global", "freeze-global", "gen-update-questions",
+    for name in ("prepare", "build-corpus", "verify", "gen-global", "gen-global-topics", "freeze-global",
+                 "gen-update-questions",
                  "preflight", "skeleton", "bench-llm", "scale-gate", "plots", "gpu-hours"):
         cmd(name)
     cmd("smoke", "--slice", "-n")
@@ -213,12 +215,14 @@ def main(argv=None) -> None:
         from .data.prepare import verify
 
         show(verify(cfg))
-    elif a.cmd in ("gen-global", "freeze-global", "gen-update-questions"):
+    elif a.cmd in ("gen-global", "gen-global-topics", "freeze-global", "gen-update-questions"):
         from .data import questions
         from .serving.llm import build_llm
 
         if a.cmd == "gen-global":
             asyncio.run(questions.generate_global(cfg, build_llm(cfg)))
+        elif a.cmd == "gen-global-topics":
+            asyncio.run(questions.generate_global_topics(cfg, build_llm(cfg)))
         elif a.cmd == "freeze-global":
             print(f"added {questions.freeze_global(cfg)} global questions")
         else:

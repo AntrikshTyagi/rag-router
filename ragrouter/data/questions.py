@@ -6,9 +6,9 @@ import re
 
 from ..config import slice_name
 from ..types import Query
-from ..config import normalized_dir, workloads_dir
-from .io import (assign_splits, load_queries, load_slice, load_update, queries_file, update_questions_file,
-                 write_jsonl)
+from ..config import normalized_dir, raw_dir, workloads_dir
+from .io import (assign_splits, load_queries, load_slice, load_update, queries_file, read_jsonl,
+                 update_questions_file, write_jsonl)
 
 PERSONAS = """Below are titles and excerpts sampled from a document collection.
 
@@ -34,6 +34,32 @@ Write {n} questions this user would ask for this task. Each question must need a
 of the entire collection (themes, trends, recurring patterns, comparisons across many documents)
 and must NOT be answerable from any single document. Do not mention "the excerpts".
 One question per line, nothing else."""
+
+# Round 2 (2026-11-30): the first round sampled 25 random excerpts from the whole mixed corpus for
+# every prompt, so many questions forced unrelated documents together or centred on one obscure
+# person. Here every prompt sees excerpts from ONE news category, the same set from persona to question.
+TOPIC_QUESTIONS = """You are writing evaluation questions for a collection of news articles about {topic}.
+Here are excerpts from {n_docs} of its {topic} articles:
+
+{excerpts}
+
+A user of this collection: {persona}
+
+Write {n} questions this user would ask about the {topic} coverage as a whole. Rules:
+- Each question needs many articles to answer well: themes, trends, recurring patterns, comparisons.
+- It must NOT be answerable from any single article.
+- Stay on {topic}. Do not combine unrelated subjects in one question.
+- Do not build a question around one named person, product or event unless several excerpts above
+  mention it.
+- One sentence, under 40 words. Do not mention "the excerpts" or "the collection".
+One question per line, nothing else."""
+
+TOPIC_PERSONAS = """Here are excerpts from news articles about {topic}:
+
+{excerpts}
+
+List {n} different kinds of people who would want to understand this {topic} news coverage as a
+whole (for example an analyst, a journalist, a student). One per line: a short description only."""
 
 UPDATE_QUESTION = """Document title: {title}
 
@@ -93,6 +119,53 @@ def freeze_global(cfg: dict) -> int:
     for f in workloads_dir(cfg).glob("*.jsonl"):
         f.rename(f.with_suffix(".jsonl.old"))  # rebuilt on next use, now with global questions
     return len(new)
+
+
+def multihop_categories(cfg: dict) -> dict[str, str]:
+    """MultiHop-RAG article title -> news category (business, sports, technology, ...)."""
+    path = raw_dir(cfg) / "multihop_rag_corpus.jsonl"
+    return {r["title"]: r.get("category") or "news" for r in read_jsonl(path)}
+
+
+async def generate_global_topics(cfg: dict, llm, personas: int = 3, per_persona: int = 6,
+                                 min_docs: int = 30, k: int = 25) -> int:
+    """Round 2 of the global questions: per MultiHop-RAG news category with at least `min_docs`
+    articles in the smallest slice, personas and questions from that category's excerpts only.
+    Writes artifacts/normalized/global_candidates_topics.txt for the hand review (P1.10)."""
+    docs = load_slice(cfg, slice_name(min(cfg["data"]["slices_mb"])))
+    cat = multihop_categories(cfg)
+    by_topic: dict[str, list] = {}
+    for d in docs:
+        if d.source == "multihop_rag":
+            by_topic.setdefault(cat.get(d.title, "news"), []).append(d)
+    rng = random.Random(cfg.get("seed", 0))
+    qg = cfg.get("question_gen") or {}
+
+    async def ask(prompt, n):
+        text = await llm.chat([{"role": "user", "content": prompt}], max_tokens=qg.get("max_tokens", 500),
+                              temperature=qg.get("temperature", 0.7))
+        return _lines(text)[:n]
+
+    out: list[str] = []
+    for topic, group in sorted(by_topic.items()):
+        print(f"  {topic}: {len(group)} articles", flush=True)
+        if len(group) < min_docs:
+            continue
+        ex = "\n".join(f"- {d.title}: {d.text[:300]}" for d in rng.sample(group, min(k, len(group))))
+        out.append(f"# ---- {topic} ({len(group)} articles in the smallest slice)")
+        for persona in await ask(TOPIC_PERSONAS.format(topic=topic, excerpts=ex, n=personas), personas):
+            prompt = TOPIC_QUESTIONS.format(topic=topic, n_docs=min(k, len(group)), excerpts=ex,
+                                            persona=persona, n=per_persona)
+            for q in await ask(prompt, per_persona):
+                if q.endswith("?") and q not in out:
+                    out.append(q)
+    path = normalized_dir(cfg) / "global_candidates_topics.txt"
+    path.write_text("# Round 2 candidates, by news category. Review by hand (P1.10); then copy the\n"
+                    "# keepers into global_candidates.txt and run `ragrouter freeze-global`.\n"
+                    + "\n".join(out) + "\n")
+    n = sum(1 for line in out if not line.startswith("#"))
+    print(f"wrote {n} candidates to {path}")
+    return n
 
 
 async def generate_update_questions(cfg: dict, llm) -> int:

@@ -10,20 +10,24 @@ paths:
   results_dir: results                # one folder per run, never edited by hand
   tracked_dir: docs/data              # committed copies of the manifests and the data card
 
+# v2 (branch v2-nebula, 2026-11-28): the same study on ece-nebula21 with a larger model. v1 (branch
+# staging) stays on ecetesla4 with Qwen3-4B. Changed here: compute, llm.model, llm.max_model_len,
+# graph.workers, vector.storage_root. Everything else (data, chunking, embedder, prompts, context
+# budgets, success rule) is identical, so v1 and v2 differ only in the model, its window and the GPU.
 compute:                              # P0.11-P0.13: fill in; used by `ragrouter scale-gate`
-  host: ecetesla4.uwaterloo.ca        # P0.1, decided 2026-11-24: shared ECE teaching server, no root
-  gpu: "NVIDIA GeForce RTX 3070 8 GB" # 7.65 GiB visible to CUDA; driver 580.178.04, CUDA 13.0
+  host: ece-nebula21.eng.uwaterloo.ca # v2: course GPU server, shared by groups 9+ through gpu-submit
+  gpu: "NVIDIA RTX PRO 6000 Blackwell 96 GB"   # SM 120; jobs limited to 2 h each (/opt/gpu-queue)
   gpu_hours_remaining: 200            # DECIDE
   gate_fraction: 0.33                 # skip a build projected above this share of what remains
 
 llm:                                  # the one shared vLLM server
   base_url: http://localhost:8000/v1
-  model: cyankiwi/Qwen3-4B-Instruct-2507-AWQ-4bit   # P0.2, revised 2026-11-24 for the 8 GB GPU.
-                                      # Qwen3-4B-Instruct-2507 (Apache 2.0, ungated, non-thinking only) in
-                                      # a 4-bit AWQ build: 3.28 GiB of weights. Qwen3-8B does not fit.
+  model: Qwen/Qwen3-30B-A3B-Instruct-2507-FP8   # v2, decided 2026-11-28. Same 2507 Instruct family as
+                                      # v1's 4B (non-thinking, Apache 2.0, ungated); mixture of experts
+                                      # with 3B parameters active per token, FP8 weights (~31 GB).
                                       # Also the default in serving/start_vllm.sh and docker-compose.yml:
                                       # change all three together, and never after indexing starts.
-  max_model_len: 16384                # the server's window (--max-model-len); 32k does not fit in 8 GB
+  max_model_len: 32768                # v2: the 32k window the proposal planned (v1: 16k for 8 GB)
   api_key: EMPTY
   timeout_s: 600
 
@@ -75,10 +79,9 @@ chunking:                             # DECIDED 2026-11-23; shared chunker, toke
 
 vector:
   url: http://localhost:6333
-  storage_root: /tmp/$USER/qdrant_storage   # Qdrant's storage directory ($USER is expanded). Local
-                                      # disk only: Qdrant does not work on NFS, and /home on ecetesla4
-                                      # is NFS. /tmp is wiped on reboot; the vector index rebuilds on
-                                      # CPU in minutes (E1 measures it)
+  storage_root: ~/qdrant_storage      # v2: /home/group16 on ece-nebula21 is local disk, so Qdrant's
+                                      # storage survives between jobs (v1: /tmp, because /home is NFS).
+                                      # scripts/nebula_job.sh passes the same path to start_qdrant.sh
   collection_prefix: slice
   top_k: 5                            # DECIDED 2026-11-23
   upsert_batch: 256
@@ -87,15 +90,12 @@ vector:
 graph:                                # LightRAG
   mode: hybrid                        # DECIDED 2026-11-23: local + global, as in Fig 1; `mix` also
                                       # pulls vector chunks and would blur the comparison
-  workers: 8                          # parallel LLM calls; the 16k-window server holds about 30k
-                                      # tokens of context cache, so more workers would only queue
-  insert_batch: 50                    # documents per checkpointed batch
-  home_quota_gb: 20                   # ecetesla4's home quota. Before each batch the build checks
-  min_free_gb: 1                      # `du ~` and stops cleanly if less than this, plus room for one
-                                      # more copy of the graph's largest file (a crash-safe save
-                                      # writes a temporary copy), would be left
-  extract_cache: true                 # LightRAG's extraction cache; index100 turns it off (quota)
-                                      # a full quota corrupted the 40 MB graph on 2026-11-29
+  workers: 48                         # v2: parallel LLM calls (v1: 8 on the 3070). 32 until 2026-11-29;
+                                      # raised with max_parallel_insert. Speed only
+  home_quota_gb: 100                  # v2: group16's quota. Before each batch the build checks `du ~`
+  min_free_gb: 10                     # and stops cleanly if less than this would be left (v1: 20, 4)
+  insert_batch: 100                   # v2: documents per checkpointed batch (v1 and v2 up to 2026-11-29:
+                                      # 50). Bigger batches idle less behind their slowest document
   persist_per_batch: true             # save LightRAG's stores once per batch, not after every document.
                                       # Same graph; the per-document saves left the GPU idle ~45%
                                       # of the time at 110k nodes (measured 2026-11-27)
@@ -103,6 +103,12 @@ graph:                                # LightRAG
   init_kwargs:                        # passed to LightRAG(...); names are for lightrag-hku 1.4.x
     entity_extract_max_gleaning: 1    # the 10 MB graph (2026-11-25 to 27) was built with 1; keep it
                                       # (P3.7). 0 would halve extraction calls for any rebuild
+    max_parallel_insert: 16           # v2: documents processed at once (LightRAG default 2, as in v1;
+                                      # v2 used 8 until 2026-11-29, when vLLM showed 5 to 23 requests
+                                      # running, none waiting and 2% of its cache in use).
+                                      # Most documents are one chunk, so 2 leaves the 96 GB card mostly
+                                      # idle. Changes speed and the order merges happen in, not what
+                                      # is extracted; v2 builds its graphs from scratch
   query_kwargs:                       # passed to QueryParam(...)
     top_k: 40
     max_total_tokens: 10000           # graph context budget; must fit the 16k window with the prompt
@@ -114,9 +120,11 @@ cost:                                 # P0.8, see ragrouter/cost.py
   usd_per_1k_completion_tokens: null
 
 data:
-  slices_mb: [10, 30, 40, 50, 100]    # 40 added 2026-11-27: the largest graph that fits the Dec 5 plan.
-                                      # 50 added 2026-11-27 after the 2.6x build speed-up, built only if
-                                      # 40 finishes early (phases slice50, trim30, index50).
+  slices_mb: [10, 30, 40, 50, 100]    # v2: 10/30/40/100 copied from v1; 50 built on nebula21 with
+                                      # `run_pipeline.sh slice50` (CPU), which stops if 10/30/40 changed.
+                                      # Slices are cut from the smallest and largest sizes only, so the
+                                      # same code gives v1 the same 50 MB documents if it builds one.
+                                      # v2 grows its graph 10 -> 30 -> 40 -> 50 (-> 100) as time allows
                                       # Slices are nested and filler order depends only on the largest
                                       # size, so adding 40 leaves 10, 30 and 100 unchanged
   reference_slice_mb: 10              # REVISED 2026-11-27 (was 100): slice for router labels, E2, E3, E4.

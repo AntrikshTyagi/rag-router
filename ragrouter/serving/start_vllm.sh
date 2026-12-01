@@ -3,9 +3,32 @@
 # vLLM pins its own torch, so install it in a separate environment (README, "Setting up ecetesla4").
 set -euo pipefail
 
-MODEL="${MODEL:-cyankiwi/Qwen3-4B-Instruct-2507-AWQ-4bit}"   # must match llm.model in configs/base.yaml and docker-compose.yml
+MODEL="${MODEL:-Qwen/Qwen3-30B-A3B-Instruct-2507-FP8}"   # must match llm.model in configs/base.yaml and docker-compose.yml
 
-# Sized for one RTX 3070 (8 GB), tested on ecetesla4 with vLLM 0.34.0 on 2026-11-24:
+# JUDGE=1: serve the E3 judge (judge.model, gpt-oss-20b) instead, in a job of its own
+# (scripts/nebula_job.sh judge). Not measured, so plain settings: its own default KV cache
+# (gpt-oss's attention sinks are not tested with an fp8 cache here) and prefix caching on, since
+# every judge prompt starts with the same instructions. Same port: the GPU holds one model at a time.
+if [[ "${JUDGE:-0}" == "1" ]]; then
+  JUDGE_MODEL="${JUDGE_MODEL:-openai/gpt-oss-20b}"   # must match judge.model in configs/base.yaml
+  echo "vLLM judge: $JUDGE_MODEL"
+  exec vllm serve "$JUDGE_MODEL" \
+    --host 127.0.0.1 \
+    --port 8000 \
+    --max-model-len 32768 \
+    --max-num-seqs 64 \
+    --enable-prefix-caching \
+    --gpu-memory-utilization 0.90 \
+    --generation-config vllm \
+    --seed 0
+fi
+
+# v2 (branch v2-nebula): sized for the RTX PRO 6000 Blackwell (96 GB) on ece-nebula21, where it runs
+# inside a gpu-submit job (scripts/nebula_job.sh). The v1 notes below are for the RTX 3070 (8 GB):
+#   v2 --max-model-len 32768    the window the proposal planned; it fits easily in 96 GB.
+#   v2 --max-num-seqs 64        room for graph.workers (32) plus E2's 32 clients.
+#   v2 CUDA graphs on           default; VLLM_EAGER=1 turns them off.
+# v1, tested on ecetesla4 with vLLM 0.34.0 on 2026-11-24:
 #   --max-model-len 16384       32k needs a 2.25 GiB cache; only 0.77 GiB was left with CUDA graphs.
 #                               Must match llm.max_model_len in configs/base.yaml.
 #   --kv-cache-dtype fp8        halves the context cache; gave 29,696 tokens (1.81 full-length requests).
@@ -26,10 +49,10 @@ MODEL="${MODEL:-cyankiwi/Qwen3-4B-Instruct-2507-AWQ-4bit}"   # must match llm.mo
 # tokens/s in eager mode. Test before adopting: vLLM must still report a cache of at least
 # 16,384 tokens at startup, and `ragrouter bench-llm` should show the gain. If adopted, make it
 # the default here, and use it for every build and measurement from then on.
-if [[ "${VLLM_CUDAGRAPHS:-0}" == "1" ]]; then
-  GRAPH_FLAGS=(--compilation-config '{"cudagraph_capture_sizes":[1,2,4,8]}')
-else
+if [[ "${VLLM_EAGER:-0}" == "1" ]]; then   # v2: CUDA graphs by default; plenty of memory
   GRAPH_FLAGS=(--enforce-eager)
+else
+  GRAPH_FLAGS=()
 fi
 #
 # VLLM_PREFIX_CACHING=1 (indexing only, 2026-11-27): reuse the shared start of prompts between
@@ -41,15 +64,15 @@ if [[ "${VLLM_PREFIX_CACHING:-0}" == "1" ]]; then
 else
   CACHE_FLAGS=(--no-enable-prefix-caching)
 fi
-echo "vLLM: CUDA graphs ${VLLM_CUDAGRAPHS:-0}, prefix caching ${VLLM_PREFIX_CACHING:-0}"
+echo "vLLM: $MODEL, eager ${VLLM_EAGER:-0}, prefix caching ${VLLM_PREFIX_CACHING:-0}"
 exec vllm serve "$MODEL" \
   --host 127.0.0.1 \
   --port 8000 \
-  --max-model-len 16384 \
+  --max-model-len 32768 \
   --kv-cache-dtype fp8 \
   "${GRAPH_FLAGS[@]}" \
-  --max-num-seqs 32 \
+  --max-num-seqs 64 \
   "${CACHE_FLAGS[@]}" \
-  --gpu-memory-utilization 0.92 \
+  --gpu-memory-utilization 0.90 \
   --generation-config vllm \
   --seed 0

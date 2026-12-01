@@ -72,7 +72,7 @@ Status words in the tracker:
 ### pending — E2 and E4 resume across 2-hour jobs
 
 - **Date:** 2026-11-30
-- **Branch:** `staging` (same code on both branches)
+- **Branch:** `v2-nebula` (same code on both branches)
 - **Plan tasks:** E2, E4
 
 **Problem.** v1's E4 started at 00:17 UTC on Dec 1 and was stopped at the 2-hour limit with nothing
@@ -98,10 +98,10 @@ run restarts the service as before, so repeats stay independent.
 
 **Verified:** 57 tests pass offline on v2.
 
-### a884955 — Fix: `e3-judge` failed with KeyError 'experiments'
+### 2a633eb — Fix: `e3-judge` failed with KeyError 'experiments'
 
 - **Date:** 2026-11-30
-- **Branch:** `staging` (same code on both branches)
+- **Branch:** `v2-nebula` (same code on both branches)
 - **Plan tasks:** E3
 
 **Problem.** The first judge jobs on nebula21 (22:51 and 22:52 UTC) judged all 78 global questions,
@@ -122,10 +122,10 @@ runs `judge_pending` on a config without `experiments`, and a CLI dry run confir
 
 **Verified:** 54 tests pass offline on v2. **Open:** rerun the two `judge` lines.
 
-### 66d1c68 — Local judge: gpt-oss-20b in its own job, after E3
+### 9c4fd0e — Local judge: gpt-oss-20b in its own job, after E3
 
 - **Date:** 2026-11-30
-- **Branch:** `staging` (same code on both branches; the job scripts are on `v2-nebula`)
+- **Branch:** `v2-nebula` (same code on both branches; the job scripts are on `v2-nebula`)
 - **Plan tasks:** P5.3, E3, P6.1, E4
 
 **Why.** The free Gemini key gave 404 for 2.5 Flash (closed to new keys) and 503 for 3.8 Flash, and a
@@ -162,10 +162,10 @@ settings, with no rate limits and no outside service.
 **Verified:** full test suite passes offline (54 tests on v2; staging's suite plus the new tests).
 **Open:** download gpt-oss-20b on nebula21; a `judgecheck` job.
 
-### d940302, c59133b — Gemini as the external judge for E3 (replaced by the next entry)
+### 96c50e4, e93b054 — Gemini as the external judge for E3 (replaced by the next entry)
 
 - **Date:** 2026-11-30
-- **Branch:** `staging` (same code on both branches)
+- **Branch:** `v2-nebula` (same code on both branches)
 - **Plan tasks:** P5.3, E3
 
 **Why.** With an empty `judge` block the generator (Qwen3) would judge its own answers. The judge is
@@ -203,10 +203,10 @@ An empty or missing key file now stops with a clear message.
 **Open:** a passing `judge_check.py` run; Gemini's free tier has low daily limits
 (E3 makes 6 calls per global test question), so a billed key is safer.
 
-### 5cccb75 — Cost rates from a benchmark on the same GPU; setup and serving results
+### 332c43e — Cost rates from a benchmark on the same GPU; setup and serving results
 
 - **Date:** 2026-11-30
-- **Branch:** `staging` (same code on both branches)
+- **Branch:** `v2-nebula` (same code on both branches)
 - **Plan tasks:** P0.8, P4.2, E1
 
 **Cost rates.** The benchmark from Nov 25 (v1, RTX 3070) gave $0.000066 per 1,000 prompt tokens and
@@ -229,10 +229,32 @@ literature comparison.
 | `docs/results/README.md` | Setup and serving section |
 | `CHANGELOG.md` | This entry |
 
+### pending — v2: the "broken" 30 MB graph was complete; `swap30` puts it back
+
+- **Date:** 2026-11-30
+- **Branch:** `v2-nebula`
+
+**Finding.** The results summary read `30MB_broken` without error: 248,628 nodes and 322,226 edges.
+A read-only check confirmed every store loads, and LightRAG's processed-document record matches
+`progress.jsonl` exactly (8,682 documents both ways). The stopped job's build had kept running after
+the stop (fixed the same morning) and finished its save after the repeat job had already failed on the
+half-written file. So the first attempt was complete at 144 batches.
+
+**`swap30`** runs inside a job (no other job can use the folder), repeats the check, moves the partial
+rebuild to `30MB_rebuild_partial` and puts the first attempt back as `30MB`. That saves about 7 GPU-hours
+of replay (the replay ran at about 32 KB per minute: cached answers skip the model, but merging still
+costs CPU time). E1 keeps the first attempt's real costs.
+
+| File | Change |
+|---|---|
+| `scripts/run_pipeline.sh` | `swap30` |
+| `scripts/nebula_job.sh` | `swap30` counts as a build step |
+| `CHANGELOG.md` | This entry |
+
 ### pending — Results folder: build cost and analysis per corpus size
 
 - **Date:** 2026-11-30
-- **Branch:** `staging` (same files on both branches)
+- **Branch:** `v2-nebula` (same files on both branches)
 
 `docs/results/` holds one page per version: v1 (Qwen3-4B, built on ecetesla4) and v2 (Qwen3-30B-A3B,
 nebula21). Each has the build cost per size step (text, GPU hours, h per MB, tokens, calls, tokens per
@@ -246,40 +268,125 @@ v2 at 10 MB took 6.6 GPU-hours and 98.2 M tokens, with 25% more nodes and 51% mo
 |---|---|
 | `docs/results/README.md`, `v1_ecetesla4.md`, `v2_nebula21.md` | New |
 | `.gitignore` | `!docs/results/`: `results*/` hid the folder |
-| `scripts/results_summary.py` | New (copied from `v2-nebula`) |
+| `scripts/results_summary.py` | New |
 | `CHANGELOG.md` | This entry |
 
-### pending — 100 MB within the quota: extraction cache off for index100; guard margin grows with the graph
+### pending — Global questions, round 2: generated per news category
 
 - **Date:** 2026-11-30
-- **Branch:** `staging`
+- **Branch:** `v2-nebula` (the questions are shared with v1)
+- **Plan tasks:** P1.9, P1.10
 
-**v1's 100 MB plan within the 20 GB quota** (sizes measured 12:20 Nov 30): the 50 MB graph folder
-holds the extraction cache (1.9 GB, its largest file), the relation and entity vector files
-(1.5 and 1.4 GB), the graph (0.43 GB) and about 0.4 GB more; the disk compresses them to about 3.5 GB.
-At 100 MB the folder would be about 7 GB with the cache, about 4 to 4.5 GB without it.
+**Review of round 1** (125 candidates written by v1's 4B model on Nov 25). Only about 36 are
+usable: broad sports themes (1, 3 to 20, 22), two cannabis-in-pregnancy questions (26, 28), about
+ten general questions on biographical films (51 to 75) and four on sports and social change (102 to
+105). The rest: more cannabis biology (41 to 50) than the 4 cannabis documents in the 10 MB slice
+support, incoherent mash-ups (76 to 100), and questions built around one or two named people or
+works (106 to 125). Document counts in the 10 MB slice backed the cuts: betting 13 to 22, playoffs
+96, injuries 158, home field 9, cannabis 4, Mediterranean diet 1, crowd noise 1.
 
-- `index100` deletes the extraction cache once it has moved the 50 MB graph, and builds with
-  `graph.extract_cache=false`. With crash-safe saves a crash costs at most one batch, so the cache
-  isn't needed.
-- `graph.min_free_gb` 4 -> 1. The guard now adds room for one more copy of the graph's largest file,
-  which a crash-safe save briefly writes, so the margin grows with the graph.
-- Before `index100`: copy the 10 and 50 MB graphs to nebula21 (group16), so the 50 MB graph survives
-  being grown in place and the local 10 MB graph can go after v1's 10 MB experiments.
+**Cause.** `gen-global` sampled 25 random excerpts from the whole mixed corpus (Wikipedia, NQ and
+news) for every prompt, so the model forced unrelated documents together.
+
+**Round 2: `ragrouter gen-global-topics`.** Uses the MultiHop-RAG news articles in the smallest
+slice, grouped by their news category (from the raw corpus). For each category with at least 30
+articles, the same 25 excerpts from that category are used for personas and questions. The prompt
+requires many-article questions, one topic, no question built around one named person or event
+unless several excerpts mention it, and under 40 words. The output goes to
+`artifacts/normalized/global_candidates_topics.txt`, kept apart from round 1. It is generated once
+with v2's 30B model (`genglobal2` phase), and the reviewed questions are frozen identically in both
+checkouts.
+
+| File | Change |
+|---|---|
+| `ragrouter/data/questions.py` | `generate_global_topics`, `multihop_categories` |
+| `ragrouter/cli.py` | `gen-global-topics` |
+| `scripts/run_pipeline.sh` | `genglobal2` phase |
+| `tests/test_global_topics.py` | New: one category per prompt; small categories and Wikipedia left out |
+| `CHANGELOG.md` | This entry |
+
+### pending — v2 scope: 50 MB, E3 at 10, 30 and 50 MB; `vec30` phase
+
+- **Date:** 2026-11-30
+- **Branch:** `v2-nebula`
+
+**Decided (team, Nov 30):** v2 grows to 50 MB and stops there; no 70 MB. E3 runs for v2 at 10, 30
+and 50 MB, and for v1 at 10 and 50 MB (v1 keeps only those two graphs). Routers, E4 and E2 run for
+both at 10 MB, on the same GPU. The job list started at 14:32 UTC-5 with v2's growth
+(`index30 index40 index50`) and v1's `vec50`.
+
+New phase `vec30` builds the 30 MB vector index that E3 at 30 MB needs (`vec50` is shared: both
+checkouts use the same Qdrant storage and the same documents).
+
+| File | Change |
+|---|---|
+| `scripts/run_pipeline.sh` | `vec30` |
+| `scripts/nebula_job.sh` | `vec30` counts as a build |
+| `CHANGELOG.md` | Hash for 700e263; this entry |
+
+### 700e263 — v1's experiments move to nebula21; shared job list for v1 and v2
+
+- **Date:** 2026-11-30
+- **Branch:** `v2-nebula` (scripts); v1's code stays on `staging`
+- **Plan tasks:** E1 to E4, P6, P4.10
+
+**Why.** v1's graphs are complete (10, 30, 40 and 50 MB on ecetesla4; 50 MB intact: 406,274 nodes,
+445,198 edges; E1 points recorded). ecetesla4 has to be handed back to other users, so v1's
+experiments run on nebula21. That also puts v1 and v2 on the same GPU, so their latency and cost
+are directly comparable; E3's answers and tokens don't depend on the GPU (temperature 0). v1 stops
+at 50 MB (team, Nov 30): no `index100`.
+
+**v1 on nebula21:** `scripts/nebula_v1_setup.sh` (as group16, no GPU) clones `staging` into
+`/home/group16/ece750-proj-v1`, copies v2's data (identical by checksum), v1's 10 and 50 MB graphs
+from `~/v1_backup` (copied from ecetesla4 on Nov 30, kept), and v1's `results/` from ecetesla4,
+downloads v1's model, and runs `verify`.
+
+**Shared job list:** group16 may have only one waiting job, so v1 and v2 can't each chain their
+own. `scripts/nebula_queue.sh` reads `~/gpu_queue.txt`, one task per line
+(`<checkout> <phase> ...`). Each job runs the first task through `nebula_job.sh` in that checkout,
+then removes the phases that passed, moves a paused or stopped task to the end (so v1 and v2 take
+turns), comments a failed task out (`# FAILED ...`) and carries on, and queues the next job while
+tasks remain. A `STOP` line at the top stops it after the current job. Tested with stand-ins for a
+pause, a finish and a failure.
+
+**Supporting changes**
+
+- `nebula_job.sh`: `REPO` picks the checkout (with `PYTHONPATH` set so that checkout's code is
+  imported, not the installed copy); `run_pipeline.sh` is taken from this branch; no self-chaining
+  while `~/gpu_queue.txt` exists or under the job list.
+- `run_pipeline.sh`: `REPO`; records each phase that passed in `DONE_FILE`; new phases `vec50`,
+  `e3_30`, `e3_40`, `e3_50` (test split only; the reference slice keeps all splits for the router's
+  labels). Every E3 phase refuses to start without frozen global questions, since adding them later
+  would mean running E3 again (`ALLOW_NO_GLOBAL=1` overrides).
+
+| File | Change |
+|---|---|
+| `scripts/nebula_queue.sh` | New: shared job list |
+| `scripts/nebula_v1_setup.sh` | New: v1 checkout on nebula21 |
+| `scripts/nebula_job.sh` | `REPO`, `PYTHONPATH`, list-aware chaining |
+| `scripts/run_pipeline.sh` | `REPO`, `DONE_FILE`, `vec50`, `e3_30/40/50`, global-question check |
+| `CHANGELOG.md` | Hash for 41199ee; this entry |
+
+### 41199ee — Disk guard margin grows with the graph
+
+- **Date:** 2026-11-30
+- **Branch:** `v2-nebula`
+
+**Disk guard margin grows with the graph** (same code as v1): `graph.min_free_gb` plus room for
+one more copy of the largest file, which a crash-safe save briefly writes. `graph.extract_cache`
+(default true) can turn LightRAG's extraction cache off; v2 keeps it on (100 GB quota).
 
 | File | Change |
 |---|---|
 | `ragrouter/pipelines/graph/pipeline.py` | `largest_file_gb`; guard margin; `graph.extract_cache` |
-| `configs/base.yaml` | `min_free_gb: 1`, `extract_cache: true` |
-| `scripts/run_pipeline.sh` | `index100`: cache deleted, built with it off |
 | `tests/test_graph_persist.py` | Guard keeps room for a 2.5 GB temporary copy |
-| `CHANGELOG.md` | Hash for fca028a; this entry |
+| `CHANGELOG.md` | Hash for 323ddaa; this entry |
 
-### fca028a — Crash-safe saves; shared guards and E3 checkpoints; 100 MB phase
+### 323ddaa — Crash-safe saves; shared guards with v1
 
 - **Date:** 2026-11-30
-- **Branch:** `staging` (v1). The same code is on `v2-nebula`.
-- **Plan tasks:** P3.9, E1, E3
+- **Branch:** `v2-nebula`. The same code is on `staging`.
+- **Plan tasks:** P3.9, E1, E3 (v2)
 
 **Why.** Two graphs were corrupted by saves cut short: v1's 40 MB graph when the disk quota filled
 (Nov 29), and v2's 30 MB graph when a job hit the 2-hour limit (Nov 30). LightRAG overwrites each
@@ -301,74 +408,292 @@ than marked done while missing from the graph.
 `pipeline.py`, used by both: v1 sets no deadline, v2 sets `graph.home_quota_gb: 100` and
 `min_free_gb: 10`. E3's checkpoints (v2) are in v1 too, so a crash during E3 loses at most one chunk.
 
-**v1 only.** `min_free_gb` 3 -> 4, because a crash-safe save briefly needs room for one more copy of
-the largest store (about 1.6 GB at 50 MB). New phase `index100` grows the 50 MB graph to 100 MB in
-place, keeping its record in `results/graph50_progress.jsonl`. Run it only after E3 at 50 MB.
-
 | File | Change |
 |---|---|
-| `ragrouter/pipelines/graph/pipeline.py` | Crash-safe saves, status saved last, deadline, disk guard |
+| `ragrouter/pipelines/graph/pipeline.py` | Crash-safe saves, status saved last, disk guard |
 | `ragrouter/preflight.py` | `saves` check |
-| `ragrouter/experiments/e3.py` | Checkpoints and resume |
-| `configs/base.yaml` | `min_free_gb: 4` |
-| `scripts/run_pipeline.sh` | `index100` |
-| `tests/test_graph_persist.py`, `tests/test_e3_resume.py` | Atomic write, save order, failed batch, quota, E3 resume |
-| `CHANGELOG.md` | Hash for e277d82; this entry |
+| `configs/base.yaml` | `graph.home_quota_gb: 100`, `graph.min_free_gb: 10` |
+| `tests/test_graph_persist.py` | Atomic write, save order, failed batch, quota |
+| `CHANGELOG.md` | Hash for e29ec88; this entry |
 
-**Verified offline:** 20 tests across the graph build, E3 resume, preflight and generation settings.
+**Verified offline:** 8 graph tests and the E3, preflight and settings tests pass.
 
-### e277d82 — Disk quota filled: 40 MB graph lost and rebuilt; quota guard; 50 MB grows in place
+### e29ec88 — v2: pause estimate per document; stopped jobs end their whole tree and requeue
 
-- **Date:** 2026-11-29
-- **Branch:** `staging` (v1, ecetesla4)
-- **Plan tasks:** P3.9, E1
+- **Date:** 2026-11-30
+- **Branch:** `v2-nebula`
+- **Plan tasks:** P3.9 (v2)
 
-**What happened.** The 30 MB graph finished at about 14:22 Nov 28 (215 batches, 1,527 min for the
-`index30` phase). The 40 MB step, started from a copy of it, ran at about 72 minutes per batch of
-about 900 KB (1.3 h per MB, the same as at 30 MB). At about 03:13 Nov 29, 9 of its 11 batches done,
-the 20 GB home quota filled: `OSError: [Errno 122] Disk quota exceeded` while recording batch 225.
+**What happened (Nov 29 to 30).** The first job with batches of 100 started a batch with too little
+time left. The pause estimate was 1.5 times the slowest of the last three batches, which were
+50-document batches of about 18 minutes. The 100-document batch took 36.6 minutes, so the job
+hit the 2-hour limit and was stopped rather than pausing. A stopped job queued no next part. Its
+repeat delivery, not recognised as finished, started and failed within a minute (`code 1`), so the
+chain ended. The stop came during a graph save: `graph_chunk_entity_relation.graphml` in the
+30 MB folder was left empty, which is why the repeat failed (`ParseError: no element found: line 1,
+column 0`). The 30 MB step had 144 lines (batches of 50 and 100) before the crash.
 
-| Use of the 20 GB quota | Size |
-|---|---|
-| vLLM environment | 6.4 GB |
-| Hugging Face cache (incl. an unused Qwen3-0.6B, 1.5 GB) | 5.5 GB |
-| Graphs: 10 / 30 / 40 MB | 0.7 / 2.2 / 2.9 GB |
-| Project environment | 1.5 GB |
-
-**Damage.** The save before it had been cut short: `graph_chunk_entity_relation.graphml` in the 40 MB
-folder ended mid-file (XML parse error at line 2,023,036). The 11 JSON stores were intact. The plan
-was to keep the 1.6 GB extraction cache and replay the 9 batches from it. But the quota was so full
-that creating the folder to hold it failed, the next command deleted the broken folder, and the
-cache and the 40 MB cost record were lost with it. About 11 hours of GPU work are redone.
-
-**Recovery (09:35 Nov 29).** The intact 30 MB graph (256,531 nodes) was moved to become the 40 MB
-starting point, and its record saved as `results/graph30_progress.jsonl` (E1's 30 MB point is also
-in the `index30` results folder). The unused Qwen3-0.6B and `~/v2-data.tar.gz` were deleted: 16 of
-20 GB used. Slice checksums checked unchanged. `index40` restarted: all 11 batches, about 14 hours,
-due about 23:30 Nov 29. E1's 40 MB cost comes from this one complete build.
+**Recovery (15:20 UTC Nov 30).** The 30 MB extraction cache was intact (JSON loads). The broken
+folder was kept as `30MB_broken`, a fresh `30MB` was copied from the intact 10 MB graph (86 lines),
+and the cache was copied in, so the 58 lost batches replay from cached answers rather than calling
+the model again. The old record is in `results/v2_graph30_progress_before_crash.jsonl`; its token
+counts replace the near-zero ones of the replayed batches for E1.
 
 **Fixes**
 
-- **Quota guard:** before each batch the graph build checks `du ~` against `graph.home_quota_gb`
-  (20) and stops cleanly, with exit code 75, if less than `graph.min_free_gb` (3) would be left.
-  Finished batches are already saved, so free space and rerun the same phase.
-- **`index50` grows in place:** it saves the 40 MB record to `results/graph40_progress.jsonl` and
-  moves the finished 40 MB graph to 50 MB rather than copying it, since two copies don't fit. v1's
-  E3 then runs at 10 MB and 50 MB.
-- **Waiter:** the overnight command that was to start `slice50 index50` matched its own command
-  line in `pgrep` and never started. It did no harm. Anchor the pattern so it matches only the run:
-  `pgrep -u $USER -f "^bash scripts/run_pipeline.sh"`.
+- **Per-document estimate:** the next batch is expected to take 1.5 times the slowest recent time
+  per document, times the batch's size. A 100-document batch after 18-minute 50-document batches is
+  now estimated at about 54 minutes.
+- **A stop signal ends the whole tree** under the running step (`run_pipeline.sh`, `tee`, the Python
+  build), not only its top shell, so no build keeps running after its job.
+- **A stopped job still queues its next part**, and a repeat of a stopped job is skipped like a
+  repeat of a finished one.
 
 | File | Change |
 |---|---|
-| `ragrouter/pipelines/graph/pipeline.py` | `check_disk` before each batch |
-| `configs/base.yaml` | `graph.home_quota_gb: 20`, `graph.min_free_gb: 3` |
-| `scripts/run_pipeline.sh` | `index50` moves the 40 MB graph and keeps its record |
-| `tests/test_graph_persist.py` | Quota guard test |
-| `CHANGELOG.md` | Hash for 853f579; this entry |
+| `ragrouter/pipelines/graph/pipeline.py` | Pause estimate per document |
+| `scripts/nebula_job.sh` | `kill_tree`, requeue on stop, repeat check covers stopped jobs |
+| `CHANGELOG.md` | Hash for 25048da; this entry |
 
-**Verified offline:** the guard stops at 18.5 of 20 GB, continues at 15 GB, and does nothing without
-a quota; the persistence tests pass.
+**Verified offline:** a 100-document batch after 18-minute 50-document batches pauses with 40
+minutes left and runs with 70; scripts pass `bash -n`.
+
+### 25048da — v2: more documents in flight for graph builds
+
+- **Date:** 2026-11-29
+- **Branch:** `v2-nebula`
+- **Plan tasks:** P3.9 (v2)
+
+**Measured (17:00 UTC Nov 29, 30 MB step at 111 of about 215 batches):** batches of 50 took 7.6
+to 10 minutes for 116 to 190 KB, about 0.9 GPU-hours per MB (10 MB: 0.5 to 0.7; v1 at this stage:
+1.3). The repeat check worked: a repeat at 15:20 UTC exited at once, and the job queued by the build
+ran with the right phases (`graph10 index30 index40 index50`).
+
+vLLM's log showed the GPU mostly idle: 5 to 23 requests running, none waiting, 2% of the context
+cache in use. Within each batch the count fell (23, 19, 14, 9, 8, 5) as short documents finished
+and the batch waited on its longest Wikipedia articles. The limit was how many documents LightRAG
+works on at once, not the GPU.
+
+**Changed for the rest of v2's builds:** `max_parallel_insert` 8 -> 16, `insert_batch` 50 -> 100,
+`graph.workers` 32 -> 48. Speed only: extraction is the same, and only the order of merges changes.
+Batches already saved stay as they are; the resume works by document, so the batch size can
+change mid-build. The report states that v2's graphs were built with these settings from this
+point.
+
+| File | Change |
+|---|---|
+| `configs/base.yaml` | `graph.workers` 48, `graph.insert_batch` 100, `max_parallel_insert` 16 |
+| `CHANGELOG.md` | Hash for 6d95d08; this entry |
+
+### 6d95d08 — v2: 10 MB graph built; repeat deliveries from the queue skipped
+
+- **Date:** 2026-11-29
+- **Branch:** `v2-nebula`
+- **Plan tasks:** P3.9, E1 (v2)
+
+**Result: the v2 10 MB graph is finished** (86 batches), and the 30 MB step had 8 batches by
+14:19 UTC Nov 29. Chaining and the time budget worked: each job paused about 8 minutes before
+its deadline, after 91 to 94 minutes of graph building, and vLLM started in about 30 s.
+
+| Job start (UTC) | Graph work | Documents done in the job |
+|---|---|---|
+| 05:08 | vec10 10.8 min, then 10 MB batches 1 to 24 | 1,200 |
+| 06:53 | 10 MB, 20 batches | 1,000 |
+| 08:36 | 10 MB, 19 batches | 950 |
+| 10:19 | rest of 10 MB, then 30 MB | 1,132 + 8 batches of 30 MB |
+
+About 0.5 to 0.7 GPU-hours per MB, roughly 2 to 2.6 times faster than v1 on the 3070
+(1.3 h per MB after the save fix).
+
+**Problem: the queue ran the first job again and again.** Every job after the first started with
+the original phase list (`vec10 graph10 ...`) and wrote to the original log file, rather than
+running the shorter list the job had queued (`graph10 index30 ...`). `tasks.py` uses
+`task_acks_late=True` with a Redis broker. Redis hands a task out again if it hasn't been marked
+done within its visibility timeout, 1 hour by default, which is shorter than the 2-hour limit. So
+any job longer than an hour is run a second time once the worker is free. Effects: about 10
+minutes per job rebuilding the vector index, and repeats that may run ahead of other groups'
+waiting jobs. The build itself is unharmed: every part resumes from the saved batches.
+
+**Fix:** `nebula_job.sh` checks its own log file, which a repeat shares with the original. If that
+log already ends with `job: finished`, the job exits at once without starting the GPU servers. The
+work continues through the part the job queued itself, in its normal place in line. **Reported
+to the course staff:** a broker visibility timeout above the job limit, e.g.
+`broker_transport_options={"visibility_timeout": 10800}`, fixes it for every group.
+
+| File | Change |
+|---|---|
+| `scripts/nebula_job.sh` | Exit on a repeat delivery |
+| `CHANGELOG.md` | Hash for fc397b1; this entry |
+
+### fc397b1 — v2: E3 pauses and resumes across 2-hour jobs
+
+- **Date:** 2026-11-29
+- **Branch:** `v2-nebula`
+- **Plan tasks:** E3, P6.1 (v2)
+
+**Why.** E3 answers every question on both routes (3,317 questions at 10 MB, plus the global
+questions once frozen) and then judges the global ones. On nebula21 a job is stopped at 2 hours,
+and E3 had no checkpoints, so a long run would lose everything.
+
+**What changed.** E3 now answers in chunks of 256 questions. Each finished chunk goes to
+`results/partial_e3_<slice>_<key>/rows.jsonl`, where the key is a hash of the exact question list.
+A rerun with the same questions reuses the same run folder, appends to its query log, and skips
+every answer already saved. With `RAGROUTER_DEADLINE` set, E3 pauses (exit 75) before a chunk
+expected to miss the deadline (1.5 times the last chunk), or before judging if less than 15
+minutes remain. The checkpoint folder is removed once the run finishes. `nebula_job.sh` already
+chains on exit 75, so `gpu-submit bash scripts/nebula_job.sh e3` runs E3 to the end on its own.
+Scores and tables are unchanged: answers are computed the same way, only saved sooner.
+
+| File | Change |
+|---|---|
+| `ragrouter/experiments/e3.py` | Chunked, checkpointed, deadline-aware |
+| `tests/test_e3_resume.py` | New: pause then resume in the same run; new question list, new checkpoint |
+| `CHANGELOG.md` | Hash for a14c6ff; this entry |
+
+**Verified offline:** both new tests pass (pause after one chunk, resume asks nothing twice, one
+run folder, checkpoint removed).
+
+### a14c6ff — v2: 50 MB slice built on nebula21; graph growth up to 100 MB
+
+- **Date:** 2026-11-28
+- **Branch:** `v2-nebula`
+
+**Problem:** the first build job (`verify vec10 graph10`) waited about 6.5 hours in the queue,
+started at 22:52 UTC, and failed at once: `verify` looked for `artifacts/corpus/50MB/manifest.json`.
+v2 lists the 50 MB slice (inherited from v1), but the data copied from v1 has none yet.
+
+**Fix and plan (team, Nov 28):** the v2 server runs well enough to aim beyond 10 MB, so v2 keeps
+50 MB and builds that slice itself with `bash scripts/run_pipeline.sh slice50`, on the CPU outside
+any GPU job. It stops if the 10, 30 or 40 MB slice changes. Slices are cut from the smallest and
+largest sizes only, so v1 would get the same 50 MB documents. New phase `index100` grows a
+finished 50 MB graph to 100 MB. v2's graph then grows 10 -> 30 -> 40 -> 50 -> 100 MB as time allows,
+each step in chained 2-hour jobs. `verify` and `slice50` now run outside GPU jobs, so a data problem
+can't waste a turn in the queue.
+
+**Chained jobs skip finished phases.** When a build pauses, `run_pipeline.sh` writes the paused
+phase and the ones after it to `RESUME_FILE`, and `nebula_job.sh` queues only those. One
+submission (`vec10 graph10 index30 index40 index50`) carries the graph through every size
+without rebuilding the vector index in each job.
+
+| File | Change |
+|---|---|
+| `configs/base.yaml` | Comment: 50 MB built on nebula21 |
+| `scripts/run_pipeline.sh` | Phase `index100` |
+| `scripts/nebula_job.sh` | `index100` counts as a build; next job starts at the paused phase |
+| `scripts/run_pipeline.sh` (loop) | Writes the remaining phases on a pause |
+| `CHANGELOG.md` | Hash for 06a18c0; this entry |
+
+### 06a18c0 — v2: first GPU job on nebula21 passed
+
+- **Date:** 2026-11-28
+- **Branch:** `v2-nebula`
+- **Plan tasks:** P0.1, P0.2, P0.4, P0.5, P0.9 (v2)
+
+**Setup** (`nebula_setup.sh`, as group16): vLLM 0.34.0 with torch 2.14.0 built for CUDA 13.0;
+the model (31.2 GB), embedder and Qdrant downloaded; 39 offline tests pass. Disk: 42 of 100 GB.
+
+**First job** (`gpu-submit bash scripts/nebula_job.sh check`, 21:13 UTC Nov 28): every check
+passed in 3 minutes, so the FP8 model runs on the Blackwell card (SM 120).
+
+| Check | Result |
+|---|---|
+| vLLM startup | 136 s, CUDA graphs on |
+| Context cache | 1,169,408 tokens: 35.7 full 32k requests at once (v1: 29,696 tokens, 1.8 of 16k) |
+| env, services, preflight | PASS |
+| extraction (P0.2) | PASS: one LightRAG extraction prompt in the right format |
+| skeleton (P0.9) | PASS in 87 s: toy corpus answered and scored on both routes |
+
+**Changed before the first build: `graph.init_kwargs.max_parallel_insert: 8`.** LightRAG works
+on 2 documents at a time by default, and most documents are one chunk, so at most a few calls would
+reach a server that can hold 36 full requests at once. 8 documents at a time keeps
+`graph.workers` (32) busy. It changes speed and the order merges happen in, not what is
+extracted. v1 keeps the default of 2, and its graphs are unchanged.
+
+**Next:** `gpu-submit bash scripts/nebula_job.sh verify vec10 graph10`.
+
+| File | Change |
+|---|---|
+| `configs/base.yaml` | `graph.init_kwargs.max_parallel_insert: 8` |
+| `CHANGELOG.md` | Hash for 5ce94cc; this entry |
+
+### 5ce94cc — v2: preflight test follows the configured Qdrant path
+
+- **Date:** 2026-11-28
+- **Branch:** `v2-nebula`
+
+**Problem:** on nebula21, `nebula_setup.sh` stopped at the offline tests: 1 failed, 38 passed.
+`test_qdrant_refuses_network_storage` expected v1's path `/tmp/$USER/qdrant_storage`, but v2
+stores Qdrant under `~/qdrant_storage`. The check itself passed.
+
+**Fix:** the test now expects the path from `vector.storage_root`.
+
+| File | Change |
+|---|---|
+| `tests/test_preflight.py` | Expected path read from the config |
+| `CHANGELOG.md` | Hash for cf51262; this entry |
+
+### cf51262 — v2: branch `v2-nebula` for ece-nebula21 (Qwen3-30B-A3B, 32k window)
+
+- **Date:** 2026-11-28
+- **Branch:** `v2-nebula` (new, from `staging` at 853f579)
+- **Plan tasks:** P0.1, P0.2, P0.11 (v2)
+
+**Why.** The course gave each group a GPU server: group16 is on ece-nebula21, with an RTX PRO
+6000 Blackwell (96 GB). v1 stays on ecetesla4 and finishes as planned. v2 repeats the study with
+a larger model and the 32k window the proposal planned, so the report can compare 4B and 30B.
+
+**What is the same as v1:** data (copied from v1, not downloaded again), chunking, embedder,
+prompts, generation settings, context budgets (40,000 characters and 10,000 graph tokens) and the
+success rule. Keeping the context budgets means v1 and v2 differ only in the model, its window
+and the hardware.
+
+**What changed**
+
+| Setting | v1 (`staging`) | v2 (`v2-nebula`) |
+|---|---|---|
+| Server | ecetesla4, RTX 3070 8 GB | ece-nebula21, RTX PRO 6000 96 GB, via `gpu-submit` |
+| Model | `cyankiwi/Qwen3-4B-Instruct-2507-AWQ-4bit` | `Qwen/Qwen3-30B-A3B-Instruct-2507-FP8` |
+| Window | 16,384 | 32,768 |
+| vLLM | eager, 32 sequences, 0.92 of memory | CUDA graphs, 64 sequences, 0.90 of memory |
+| `graph.workers` | 8 | 32 |
+| Qdrant storage | `/tmp/$USER/qdrant_storage` | `~/qdrant_storage` (local disk on nebula21) |
+
+**The job system** (`/opt/gpu-queue/tasks.py`): each job runs at most 2 hours, one job at a
+time on the server, one waiting job per user, and the GPU is reachable only inside a job.
+
+- `scripts/nebula_setup.sh`: one-time setup without the GPU, as group16. It installs vLLM 0.34.0
+  and the project into `/home/group16`, downloads the model and embedder weights and Qdrant, and
+  runs the offline tests.
+- `scripts/nebula_job.sh`: one job. It starts Qdrant and vLLM, runs `run_pipeline.sh` phases or
+  `check`, and stops both servers on any exit. Long steps run in the background so a stop
+  signal is handled within the 5 seconds `tasks.py` allows. Prefix caching is on only for
+  build phases.
+- **Time budget:** the job sets `RAGROUTER_DEADLINE`. The graph build pauses before a batch
+  expected to miss it (1.5 times the slowest of the last three batches) and exits with code 75.
+  Every finished batch is saved, so the job queues its next part, which resumes there.
+- `run_pipeline.sh`: new phases `verify`, `vec10`, `graph10`; exit code 0, 75 (paused) or 1.
+- `start_qdrant.sh`: `QDRANT_DOWNLOAD_ONLY=1` for setup.
+
+**Files changed**
+
+| File | Change |
+|---|---|
+| `configs/base.yaml` | v2 compute, model, window, workers, Qdrant storage |
+| `ragrouter/serving/start_vllm.sh`, `docker-compose.yml` | v2 model and flags |
+| `ragrouter/pipelines/graph/pipeline.py` | `RAGROUTER_DEADLINE`, `BuildPaused` (exit 75) |
+| `scripts/run_pipeline.sh` | `verify`, `vec10`, `graph10`; exit codes |
+| `scripts/nebula_setup.sh`, `scripts/nebula_job.sh` | New |
+| `scripts/start_qdrant.sh` | Download-only option |
+| `tests/test_graph_persist.py` | Pause test |
+| `tests/test_generation_settings.py`, `tests/test_preflight.py` | v2 model and window |
+| `README.md` | v2 section |
+
+**Verified offline:** the settings and preflight tests, the persistence tests and the new pause
+test pass; all scripts pass `bash -n`.
+
+**Not verified yet:** that vLLM 0.34.0 runs on the Blackwell card (SM 120) with this FP8 model,
+and the speed. The first job (`check`) tests both. Fallback if FP8 fails there: the BF16 build
+`Qwen/Qwen3-30B-A3B-Instruct-2507` (about 61 GB).
 
 ### 853f579 — 50 MB step prepared; note on one interrupted batch
 

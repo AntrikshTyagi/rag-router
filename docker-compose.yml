@@ -20,9 +20,9 @@ services:
     # Model must match llm.model in configs/base.yaml. --generation-config vllm stops the model
     # repo's generation_config.json from supplying sampling defaults (P0.3).
     # Same flags as ragrouter/serving/start_vllm.sh, which explains each one.
-    command: ["--model", "${MODEL:-cyankiwi/Qwen3-4B-Instruct-2507-AWQ-4bit}", "--max-model-len", "16384",
-              "--kv-cache-dtype", "fp8", "--enforce-eager", "--max-num-seqs", "32",
-              "--no-enable-prefix-caching", "--gpu-memory-utilization", "0.92",
+    command: ["--model", "${MODEL:-Qwen/Qwen3-30B-A3B-Instruct-2507-FP8}", "--max-model-len", "32768",
+              "--kv-cache-dtype", "fp8", "--max-num-seqs", "64",
+              "--no-enable-prefix-caching", "--gpu-memory-utilization", "0.90",
               "--generation-config", "vllm", "--seed", "0"]
     ports: ["127.0.0.1:8000:8000"]   # this machine only: the API has no password
     ipc: host

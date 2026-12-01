@@ -1,5 +1,6 @@
 """`ragrouter preflight` against stand-ins: no vLLM, Qdrant or LightRAG needed."""
 import dataclasses
+import os
 import types
 from pathlib import Path
 
@@ -52,7 +53,7 @@ def test_vllm_model_and_window():
     cfg = load_config(BASE)
     m, w = cfg["llm"]["model"], cfg["llm"]["max_model_len"]
     assert preflight.check_vllm(cfg, fetch=lambda u: {"data": [{"id": m, "max_model_len": w}]})[0] == "PASS"
-    status, why = preflight.check_vllm(cfg, fetch=lambda u: {"data": [{"id": m, "max_model_len": 32768}]})
+    status, why = preflight.check_vllm(cfg, fetch=lambda u: {"data": [{"id": m, "max_model_len": w // 2}]})
     assert status == "FAIL" and "32768" in why
     status, why = preflight.check_vllm(cfg, fetch=lambda u: {"data": [{"id": "other/model"}]})
     assert status == "FAIL" and "other/model" in why
@@ -63,7 +64,9 @@ def test_qdrant_refuses_network_storage(monkeypatch):
     cfg = load_config(BASE)
     up = lambda u: {"title": "qdrant", "version": "1.20.0"}  # noqa: E731
     status, why = preflight.check_qdrant(cfg, fetch=up, fs_type=lambda p: "tmpfs")
-    assert status == "PASS" and "/tmp/tester/qdrant_storage" in why
+    # v2 stores Qdrant under ~ (local disk on nebula21); v1 under /tmp/$USER. Expect whatever the config says.
+    expected = os.path.expanduser(os.path.expandvars(cfg["vector"]["storage_root"]))
+    assert status == "PASS" and expected in why
     status, why = preflight.check_qdrant(cfg, fetch=up, fs_type=lambda p: "nfs4")
     assert status == "FAIL" and "NFS" in why
 

@@ -22,6 +22,8 @@ if [[ ! -x "$DIR/qdrant" ]]; then
   rm -f "$DIR/$ASSET"
 fi
 
+[[ "${QDRANT_DOWNLOAD_ONLY:-0}" == "1" ]] && { echo "Qdrant $VERSION ready in $DIR"; exit 0; }   # v2 setup
+
 mkdir -p "$STORAGE" "$STORAGE/../qdrant_snapshots"
 cd "$STORAGE/.."   # Qdrant writes a few working files next to where it starts
 export QDRANT__STORAGE__STORAGE_PATH="$STORAGE"

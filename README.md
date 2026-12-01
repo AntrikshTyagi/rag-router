@@ -5,6 +5,34 @@ Idea #3), structured to follow the end-to-end implementation plan: two retrieval
 behind one query API, a router that picks between them, a harness that measures quality,
 cost and latency, and E1–E5 on top.
 
+## v2 on ece-nebula21 (this branch)
+
+Branch `v2-nebula` runs the same study on the course GPU server (RTX PRO 6000 Blackwell,
+96 GB) with **Qwen/Qwen3-30B-A3B-Instruct-2507-FP8** and a **32k window**. v1 (branch
+`staging`) stays on ecetesla4 with Qwen3-4B and a 16k window. Data, chunking, embedder, prompts,
+context budgets and the success rule are identical, so v1 against v2 isolates the model.
+
+GPU work on nebula21 runs only through `gpu-submit`, as the group account, at most 2 hours
+per job, one job at a time on the server, one waiting job per user.
+
+```bash
+ssh <uwid>@ece-nebula21.eng.uwaterloo.ca          # VPN if off campus
+sudo -u group16 -H bash                            # everything below as group16
+cd /home/group16
+git clone -b v2-nebula https://git.uwaterloo.ca/a22dubey/ece750-proj.git
+cd ece750-proj
+bash scripts/nebula_setup.sh                       # once, no GPU: envs, weights (~31 GB), Qdrant
+# copy v1's data so both versions use the same documents and questions (see CHANGELOG, v2 entry)
+gpu-submit bash scripts/nebula_job.sh check        # first job: servers, preflight, skeleton
+gpu-submit bash scripts/nebula_job.sh verify vec10 graph10   # 10 MB indexes; chains itself
+gpu-submit bash scripts/nebula_job.sh e3           # then e3, routers, integration, e4, e2
+```
+
+`scripts/nebula_job.sh` starts Qdrant and vLLM inside the job and always stops them. It sets
+`RAGROUTER_DEADLINE`, and a graph build pauses (exit 75) before a batch that would not finish
+in time; the job then queues its next part, behind anyone already waiting. Logs:
+`gpu_job_<pid>.log` in the repo folder and `~/gpu_reports/`.
+
 ## Status
 
 | Part | State |

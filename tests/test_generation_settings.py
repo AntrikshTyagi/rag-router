@@ -18,7 +18,7 @@ BASE = ROOT / "configs" / "base.yaml"
 
 def test_model_is_the_same_in_config_and_both_launchers():
     model = load_config(BASE)["llm"]["model"]
-    assert model == "cyankiwi/Qwen3-4B-Instruct-2507-AWQ-4bit"
+    assert model == "Qwen/Qwen3-30B-A3B-Instruct-2507-FP8"   # v2; v1 (staging) uses the 4B AWQ build
     script = (ROOT / "ragrouter" / "serving" / "start_vllm.sh").read_text()
     compose = (ROOT / "docker-compose.yml").read_text()
     assert re.search(r'MODEL="\$\{MODEL:-([^}]+)\}"', script).group(1) == model
